@@ -1,12 +1,11 @@
 {
   "name": "hangong",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "汉宫 (Han Gong) v2 · 载荷无关的网关系统提示词投递器 | Payload-agnostic system-prompt delivery for the magpie gateway: bring your own payloads, target by provider, model or agent. 网关中间件 + 原生控制台页面",
   "type": "module",
   "files": [
     "hangong.middleware.js",
     "hangong-payloads.js",
-    "hangong-prompt.js",
     "payloads/",
     "page/",
     "README.md",

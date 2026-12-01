@@ -634,8 +634,8 @@ t("中间件不含寒霜握手 / 激活词轻路由逻辑（已整段移除）",
   }
 })
 
-t("历史产物 hangong-prompt.js 仍然在仓库里（未删除）", () => {
-  assert.doesNotThrow(() => readFileSync(new URL("./hangong-prompt.js", import.meta.url), "utf8"))
+t("历史产物 hangong-prompt.js 已从仓库删除（v2.0.1）", () => {
+  assert.throws(() => readFileSync(new URL("./hangong-prompt.js", import.meta.url), "utf8"))
 })
 
 /* ────────────────────────── 汇总 ────────────────────────── */

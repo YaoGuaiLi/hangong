@@ -268,8 +268,8 @@ node scripts/build-payloads.mjs --check  # 只校验产物是否与源一致（C
   那批载荷有意义的"激活词握手轻路由"（收到固定词就回一句固定话术，跳过完整提示词）。
 - **v2.0.0 把绑定整体拆掉了**：中间件改为 import `hangong-payloads.js`（由 `payloads/`
   构建），握手逻辑整段删除，`prompts/` 下的硬绑定移除。
-- 这些历史文件**没有删除**，只作为历史产物留在仓库里，**不再被任何代码引用**：
-  `hangong-prompt.js`（5 份载荷的构建产物）、`assets/hangong-prompt.md`（v5.2 源文本）、
+- **v2.0.1 删除了 `hangong-prompt.js`**（5 份载荷的构建产物，git 历史里仍可找回）。
+  仍在仓库里、但**不被任何代码引用**的历史产物：`assets/hangong-prompt.md`（v5.2 源文本）、
   `scripts/build-prompts.mjs` / `scripts/build-prompt.mjs`（旧构建链）。
 - 本仓库的 `LICENSE` 是 MIT，覆盖的是**代码**，不覆盖任何第三方载荷文本。
 
@@ -335,8 +335,7 @@ page/
   agents.js             # 已知 agent 名单（输入建议用）
 scripts/build-payloads.mjs   # 载荷构建链
 hangong.test.mjs        # 零依赖测试
-hangong-prompt.js       # 历史产物：v1.x 的 5 份内置载荷（已解耦，不引用）
-assets/hangong-prompt.md     # 历史产物：v5.2 源文本
+assets/hangong-prompt.md     # 历史产物：v5.2 源文本（已解耦，不引用）
 cases.json              # 历史产物：v1.x 测试夹具（新测试不再使用）
 ```
 
