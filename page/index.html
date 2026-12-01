@@ -150,6 +150,16 @@
   .addbox .arow { display: flex; gap: 8px; margin-bottom: 8px; }
   .addbox .count { color: var(--muted); font-size: 11.5px; text-align: right; margin-top: 4px; }
 
+  /* 按目标覆盖（targets）：目标行 + 覆盖项编辑器 */
+  .trow { border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; background: var(--bg); }
+  .trow .crow { border: 0; padding: 0; background: transparent; }
+  .ovline { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+  .ovline input[type="checkbox"] { flex: none; margin: 0; }
+  .ovlabel { flex: none; width: 150px; font-size: 12.5px; color: var(--muted); }
+  .ovctl { flex: 1; min-width: 0; }
+  .ovctl.seg { flex: none; }
+  .ovctl.switch { flex: none; }
+
   .bar {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 5;
     background: color-mix(in srgb, var(--panel) 92%, transparent);

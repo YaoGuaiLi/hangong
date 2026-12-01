@@ -96,6 +96,11 @@ const SCHEMA = [
     label: "自定义载荷",
     hint: "粘贴文本 + 起个名字即可加入，选中时用 custom:<id>。存在 plugins.json 里，不写文件。",
   },
+  {
+    key: "targets", type: "targets", def: {},
+    label: "按目标覆盖",
+    hint: "对指定供应商或 agent 覆盖上面的全局设置。合并顺序：全局 ← agent ← 供应商目标（供应商最具体、最后生效）。可覆盖：载荷 / 插入位置 / 覆盖开关 / 缓存断点 / 连接符。注意：出现任何供应商目标后，全部注入都会改在 onProvider 阶段发生（即使「供应商定向」留空）。",
+  },
 ]
 
 /* ─────────────────────────── 小工具 ─────────────────────────── */
@@ -211,6 +216,36 @@ const NORM = {
   },
   payloads: (v) => uniq(asArray(v).map((x) => x.trim()).filter(Boolean)), // 顺序有意义 → 不排序
   custom: (v) => normalizeCustom(v),
+  targets: (v) => normalizeTargetsOption(v),
+}
+
+/** 单个覆盖项归一：只留五个合法字段里类型正确的值（空覆盖项返回 {}） */
+function normalizeOneOverride(val) {
+  const ov = {}
+  if (!val || typeof val !== "object" || Array.isArray(val)) return ov
+  const sel = asArray(val.selected).map((x) => x.trim()).filter(Boolean)
+  if (sel.length) ov.selected = uniq(sel)
+  if (val.position === "prepend" || val.position === "append") ov.position = val.position
+  if (typeof val.override === "boolean") ov.override = val.override
+  if (typeof val.cache === "boolean") ov.cache = val.cache
+  if (typeof val.separator === "string" && val.separator) ov.separator = val.separator
+  return ov
+}
+
+/** targets 归一（与中间件 normalizeTargets 同一套规则）：键排序、只留合法字段 */
+function normalizeTargetsOption(v) {
+  const out = {}
+  if (!v || typeof v !== "object" || Array.isArray(v)) return out
+  const keys = Object.keys(v).sort()
+  for (const key of keys) {
+    const m = /^(provider|agent):(.+)$/.exec(key)
+    if (!m) continue
+    const id = m[2].trim().toLowerCase()
+    if (!id) continue
+    const ov = normalizeOneOverride(v[key])
+    if (Object.keys(ov).length) out[m[1] + ":" + id] = ov
+  }
+  return out
 }
 
 function normalizeCustom(v) {
@@ -231,10 +266,11 @@ function normalizeCustom(v) {
 
 /* ─────────────────────────── 草稿状态 ─────────────────────────── */
 
-// 需要保持顺序 / 需要跨控件联动的两处，单独放草稿：
+// 需要保持顺序 / 需要跨控件联动的几处，单独放草稿：
 //   draft.selected —— 载荷注入顺序
 //   draft.custom   —— 自定义载荷列表（同时决定载荷下拉里有哪些 custom: 选项）
-const draft = { selected: [], custom: [] }
+//   draft.targets  —— 按目标覆盖列表（[{kind, id, ov}]，ov 只放勾选启用的字段）
+const draft = { selected: [], custom: [], targets: [] }
 const instances = {} // key → { read, write, refresh? }
 
 /* ─────────────────────────── 卡片式多选（providers / agents 共用） ─────────────────────────── */
@@ -833,6 +869,366 @@ const BUILD = {
       },
     }
   },
+
+  /* 按目标覆盖（targets）：键 provider:<id> / agent:<id>，值覆盖五个字段。
+     与中间件同一套规则：position 只有 prepend/append；空覆盖项的 target 无效。 */
+  targets(host, spec) {
+    host.appendChild(labelNode(spec))
+
+    // ── 添加区：目标类型（供应商 / agent）+ 卡片选择 + 自由填写 ──
+    let kind = "provider"
+    const seg = document.createElement("div")
+    seg.className = "seg vseg"
+    for (const [value, label] of [["provider", "供应商"], ["agent", "agent"]]) {
+      const l = document.createElement("label")
+      const r = document.createElement("input")
+      r.type = "radio"
+      r.name = "target_kind"
+      r.value = value
+      r.checked = value === "provider"
+      const s = document.createElement("span")
+      s.textContent = label
+      l.appendChild(r)
+      l.appendChild(s)
+      r.addEventListener("change", () => {
+        kind = r.value
+        renderPick()
+      })
+      seg.appendChild(l)
+    }
+    host.appendChild(seg)
+
+    const pick = document.createElement("div")
+    host.appendChild(pick)
+
+    const addRow = document.createElement("div")
+    addRow.className = "vadd"
+    const addInput = document.createElement("input")
+    addInput.type = "text"
+    addInput.placeholder = "自由填写目标 id（如 together、opencode）"
+    const addBtn = document.createElement("button")
+    addBtn.type = "button"
+    addBtn.textContent = "添加目标"
+    addRow.appendChild(addInput)
+    addRow.appendChild(addBtn)
+    host.appendChild(addRow)
+
+    const note = document.createElement("div")
+    note.className = "empty"
+    host.appendChild(note)
+
+    function pickItems() {
+      const out = []
+      if (kind === "provider") {
+        for (const id of PROVIDER_IDS) out.push(id)
+      } else {
+        for (const a of AGENTS) out.push(a.id)
+      }
+      return out
+    }
+
+    function renderPick() {
+      pick.textContent = ""
+      const wrap = document.createElement("div")
+      wrap.className = "tcards"
+      for (const id of pickItems()) {
+        const b = document.createElement("button")
+        b.type = "button"
+        b.className = "tcard"
+        b.textContent = id
+        b.title = "添加 " + kind + ":" + id + " 目标"
+        b.addEventListener("click", () => addTarget(id))
+        wrap.appendChild(b)
+      }
+      pick.appendChild(wrap)
+      note.textContent =
+        kind === "provider"
+          ? "点卡片添加供应商目标。注意：出现任何供应商目标后，全部注入都会改在 onProvider 阶段发生。"
+          : "点卡片添加 agent 目标。agent 身份在 onRequest 就能判，不影响注入点。"
+    }
+
+    function addTarget(id) {
+      id = String(id).trim().toLowerCase()
+      if (!id) return toast("先填一个 id", "warn")
+      const key = kind + ":" + id
+      const existing = draft.targets.find((x) => x.kind + ":" + x.id === key)
+      if (existing) {
+        existing.open = true
+        return toast("「" + key + "」已存在", "warn")
+      }
+      draft.targets.push({ kind: kind, id: id, ov: {}, open: true })
+      renderList()
+      onChange()
+    }
+    addBtn.addEventListener("click", () => addTarget(addInput.value))
+    addInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault()
+        addTarget(addInput.value)
+      }
+    })
+
+    // ── 已有目标列表：每行一个 target，可展开编辑覆盖项、可删除 ──
+    const list = document.createElement("div")
+    list.className = "clist"
+    host.appendChild(list)
+
+    // 某个覆盖字段启用时，初始值取该字段在全局 SCHEMA 里的默认
+    function defaultOf(field) {
+      for (const s of SCHEMA) if (s.key === field) return s.def
+      return undefined
+    }
+
+    const OV_SPEC = [
+      { field: "selected", label: "载荷", kind: "payloads" },
+      { field: "position", label: "插入位置", kind: "enum", options: [["prepend", "最前面"], ["append", "最后面"]] },
+      { field: "override", label: "覆盖已有系统提示词", kind: "bool" },
+      { field: "cache", label: "anthropic 缓存断点", kind: "bool" },
+      { field: "separator", label: "连接符", kind: "escaped" },
+    ]
+
+    function summaryOf(ov) {
+      const bits = []
+      for (const s of OV_SPEC) {
+        if (!hasOwn(ov, s.field)) continue
+        const v = ov[s.field]
+        if (s.field === "selected") bits.push("载荷 " + v.length + " 段")
+        else if (s.field === "position") bits.push(v === "append" ? "位置=最后面" : "位置=最前面")
+        else if (s.field === "override") bits.push(v ? "覆盖=开" : "覆盖=关")
+        else if (s.field === "cache") bits.push(v ? "缓存=开" : "缓存=关")
+        else if (s.field === "separator") bits.push("连接符=" + describeSeparator(v).replace("当前：", ""))
+      }
+      return bits.length ? bits.join(" · ") : "无覆盖项"
+    }
+
+    function renderList() {
+      list.textContent = ""
+      if (!draft.targets.length) {
+        const e = document.createElement("div")
+        e.className = "empty"
+        e.textContent = "还没有目标。上面选类型、点卡片（或自由填写 id）添加。"
+        list.appendChild(e)
+        return
+      }
+      for (const t of draft.targets) {
+        list.appendChild(targetRow(t))
+      }
+    }
+
+    function targetRow(t) {
+      const wrap = document.createElement("div")
+      wrap.className = "trow"
+
+      const row = document.createElement("div")
+      row.className = "crow"
+      const nm = document.createElement("div")
+      nm.className = "cname"
+      nm.textContent = t.kind + ":" + t.id
+      nm.title = t.kind === "provider" ? "供应商目标" : "agent 目标"
+      const meta = document.createElement("span")
+      meta.className = "cmeta"
+      meta.textContent = summaryOf(t.ov)
+      const edit = document.createElement("button")
+      edit.type = "button"
+      edit.textContent = t.open ? "收起" : "编辑"
+      edit.addEventListener("click", () => {
+        t.open = !t.open
+        renderList()
+      })
+      const del = document.createElement("button")
+      del.type = "button"
+      del.textContent = "删除"
+      del.addEventListener("click", () => {
+        draft.targets = draft.targets.filter((x) => x !== t)
+        renderList()
+        onChange()
+      })
+      row.appendChild(nm)
+      row.appendChild(meta)
+      row.appendChild(edit)
+      row.appendChild(del)
+      wrap.appendChild(row)
+
+      if (t.open) wrap.appendChild(editor(t))
+      return wrap
+    }
+
+    /** 覆盖项编辑器：五个字段，勾选 = 启用该字段的覆盖 */
+    function editor(t) {
+      const box = document.createElement("div")
+      box.className = "addbox"
+
+      for (const s of OV_SPEC) {
+        const line = document.createElement("div")
+        line.className = "ovline"
+
+        const cb = document.createElement("input")
+        cb.type = "checkbox"
+        cb.checked = hasOwn(t.ov, s.field)
+        cb.id = "ov_" + t.kind + "_" + t.id + "_" + s.field
+        const lab = document.createElement("label")
+        lab.className = "ovlabel"
+        lab.htmlFor = cb.id
+        lab.textContent = s.label
+        line.appendChild(cb)
+        line.appendChild(lab)
+
+        let control
+        if (s.kind === "payloads") {
+          control = document.createElement("select")
+          control.multiple = true
+          control.size = 4
+          const opts = []
+          for (const p of PAYLOADS) opts.push(p.id)
+          for (const c of draft.custom) opts.push("custom:" + c.id)
+          for (const id of opts) {
+            const o = document.createElement("option")
+            o.value = id
+            o.textContent = id
+            control.appendChild(o)
+          }
+          control.addEventListener("change", () => {
+            const chosen = Array.from(control.selectedOptions).map((o) => o.value)
+            const cur = hasOwn(t.ov, s.field) ? t.ov[s.field] : []
+            // 保留已勾选但不在下拉里的 id（未找到的定义也要能看见）
+            const next = cur.filter((id) => chosen.indexOf(id) !== -1 || opts.indexOf(id) === -1)
+            for (const id of chosen) if (next.indexOf(id) === -1) next.push(id)
+            if (cb.checked) t.ov[s.field] = next
+            sync()
+          })
+        } else if (s.kind === "enum") {
+          control = document.createElement("div")
+          control.className = "seg"
+          const name = "ovpos_" + t.kind + "_" + t.id
+          for (const [value, label] of s.options) {
+            const l = document.createElement("label")
+            const r = document.createElement("input")
+            r.type = "radio"
+            r.name = name
+            r.value = value
+            const sp = document.createElement("span")
+            sp.textContent = label
+            l.appendChild(r)
+            l.appendChild(sp)
+            r.addEventListener("change", () => {
+              if (cb.checked) {
+                t.ov[s.field] = value
+                sync()
+              }
+            })
+            control.appendChild(l)
+          }
+        } else if (s.kind === "bool") {
+          control = document.createElement("button")
+          control.type = "button"
+          control.className = "switch"
+          control.setAttribute("role", "switch")
+          control.addEventListener("click", () => {
+            control.setAttribute("aria-checked", control.getAttribute("aria-checked") === "true" ? "false" : "true")
+            if (cb.checked) {
+              t.ov[s.field] = control.getAttribute("aria-checked") === "true"
+              sync()
+            }
+          })
+        } else {
+          // escaped：连接符，输入框里显示转义形式
+          control = document.createElement("input")
+          control.type = "text"
+          control.addEventListener("input", () => {
+            if (cb.checked) {
+              t.ov[s.field] = unescapeText(control.value)
+              sync()
+            }
+          })
+        }
+        control.className += " ovctl"
+        line.appendChild(control)
+        box.appendChild(line)
+
+        function sync() {
+          metaSync()
+          onChange()
+        }
+        function metaSync() {
+          const rowMeta = box.closest(".trow")?.querySelector(".cmeta")
+          if (rowMeta) rowMeta.textContent = summaryOf(t.ov)
+        }
+
+        // 勾选切换：启用时把该字段写进 t.ov（初始值 = 全局默认），取消时移除
+        cb.addEventListener("change", () => {
+          if (cb.checked) {
+            if (s.kind === "payloads") {
+              t.ov[s.field] = hasOwn(t.ov, s.field) ? t.ov[s.field] : []
+            } else if (s.kind === "enum") {
+              t.ov[s.field] = hasOwn(t.ov, s.field) ? t.ov[s.field] : defaultOf("position")
+            } else if (s.kind === "bool") {
+              t.ov[s.field] = hasOwn(t.ov, s.field) ? t.ov[s.field] : defaultOf(s.field)
+              control.setAttribute("aria-checked", t.ov[s.field] ? "true" : "false")
+            } else {
+              t.ov[s.field] = hasOwn(t.ov, s.field) ? t.ov[s.field] : "\n\n"
+              control.value = escapeText(t.ov[s.field])
+            }
+          } else {
+            delete t.ov[s.field]
+          }
+          metaSync()
+          onChange()
+        })
+
+        // 初始渲染控件的当前值
+        if (hasOwn(t.ov, s.field)) {
+          const v = t.ov[s.field]
+          if (s.kind === "payloads") {
+            for (const o of control.options) {
+              o.selected = v.indexOf(o.value) !== -1
+            }
+            // 不在下拉里的 id 补一个选项，保证往返可见
+            for (const id of v) {
+              if (!Array.from(control.options).some((o) => o.value === id)) {
+                const o = document.createElement("option")
+                o.value = id
+                o.textContent = id + "（未找到）"
+                o.selected = true
+                control.appendChild(o)
+              }
+            }
+          } else if (s.kind === "enum") {
+            for (const r of control.querySelectorAll("input")) {
+              r.checked = r.value === (v === "append" ? "append" : "prepend")
+            }
+          } else if (s.kind === "bool") {
+            control.setAttribute("aria-checked", v ? "true" : "false")
+          } else {
+            control.value = escapeText(v)
+          }
+        }
+      }
+
+      return box
+    }
+
+    renderPick()
+    renderList()
+    return {
+      read: () => {
+        const out = {}
+        for (const t of draft.targets) {
+          const ov = normalizeOneOverride(t.ov)
+          if (Object.keys(ov).length) out[t.kind + ":" + t.id] = ov
+        }
+        return out
+      },
+      write: (v) => {
+        const norm = normalizeTargetsOption(v)
+        draft.targets = []
+        for (const key of Object.keys(norm).sort()) {
+          const sep = key.indexOf(":")
+          draft.targets.push({ kind: key.slice(0, sep), id: key.slice(sep + 1), ov: norm[key], open: false })
+        }
+        renderList()
+      },
+    }
+  },
 }
 
 function labelNode(spec) {
@@ -904,6 +1300,8 @@ function summarize() {
   bits.push(o.models.length ? "模型 " + (o.model_match === "exact" ? "=" : "前缀 ") + o.models.join("/") : "全部模型")
   if (o.agents.length) bits.push("agent " + o.agents.join("/"))
   if (o.agents_off.length) bits.push("排除 " + o.agents_off.join("/"))
+  const targetKeys = Object.keys(o.targets || {})
+  if (targetKeys.length) bits.push("目标覆盖 " + targetKeys.length + " 个")
   return bits.join(" · ")
 }
 

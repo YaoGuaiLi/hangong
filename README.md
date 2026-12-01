@@ -333,7 +333,9 @@ node scripts/build-payloads.mjs --check  # 只校验产物是否与源一致（C
   这些无关差异把"没改"误报成"改过"。
 - 控件：总开关、供应商多选（`<select multiple>`）、载荷多选下拉 + 顺序调整（↑ / ↓ / ×）、
   模型筛选 + 匹配方式、agent 白名单/排除、自定义载荷列表（新增 / 删除）、
-  override / position / cache。
+  override / position / cache、**按目标覆盖（targets）**——选目标类型（供应商 / agent，
+  复用卡片式选择）+ id，勾选要覆盖的字段（载荷 / 位置 / 覆盖开关 / 缓存断点 / 连接符），
+  已有目标可展开编辑、可删除。
 - 页面脚本是**普通 `<script>`**，不是 ES module —— 沙箱 iframe 里的模块 base 解析不可靠。
 - 添加自定义载荷会立刻写回，**下一个请求即生效**。
 
