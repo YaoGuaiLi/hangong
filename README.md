@@ -39,7 +39,7 @@ v2 与 v1 的根本区别：**中间件不再认识任何具体载荷**。v1 把
 | 多载荷 | 固定一段 | `options.selected` 有序多选，按序拼接，自定连接符 |
 | 自定义载荷 | 改代码 | 控制台里粘贴文本即可，存进 `options.custom` |
 | 模型 / agent 过滤 | 一般只有全局开关 | `models` + `model_match`（前缀/精确）、`agents` / `agents_off` |
-| anthropic 缓存断点 | 少见 | 自动挂 `cache_control`，并且尊重 4 个断点的上限 |
+| anthropic 缓存断点 | 少见 | 可选挂 `cache_control`（默认关），并尊重 4 个断点的上限 |
 | 幂等 | 无 | `<!--hangong-->` 标记，三种 body 形状都能识别 |
 
 如果你的需求就是"一段固定提示词灌给所有请求"，用社区版更省事。汉宫解决的是
@@ -154,7 +154,7 @@ magpie 给了两个 hook，能力边界不一样，这决定了整个注入策�
 | `separator` | string | `"\n\n"` | 多载荷之间的连接文本。 |
 | `override` | bool | `true` | 请求里已有系统提示词时是否仍然注入。`false` = 遇到已有系统提示词就整条跳过。 |
 | `position` | `"prepend"` \| `"append"` | `"prepend"` | 注入内容放在已有系统提示词的前面还是后面。`prepend` 的共享前缀更稳定，利于缓存。 |
-| `cache` | bool | `true` | anthropic 协议下是否给注入块挂 `cache_control: {type:"ephemeral"}` 断点。 |
+| `cache` | bool | `false` | anthropic 协议下是否给注入块挂 `cache_control: {type:"ephemeral"}` 断点。**默认关**：`system` 保持字符串形态，兼容性最好；显式 `{"cache": true}` 才开启（开 = 块数组 + 断点）。 |
 | `custom` | `[{id,name,text}]` | `[]` | 自定义载荷，由控制台页面写入。`selected` 里用 `custom:<id>` 选中。 |
 
 **过滤器顺序固定**：`enabled` → agent（`agents` / `agents_off`）→ model → provider。
@@ -170,11 +170,14 @@ magpie 给了两个 hook，能力边界不一样，这决定了整个注入策�
 
 ### anthropic 的缓存断点
 
-`cache: true`（默认）时，anthropic 协议的注入块会带上 `cache_control: {type:"ephemeral"}`。
+**默认关**（`cache: false`，或不写这个字段）：anthropic 的 `system` 保持字符串形态，
+对第三方"anthropic 兼容"端点兼容性最好。显式 `cache: true` 时，anthropic 协议的注入块
+会带上 `cache_control: {type:"ephemeral"}`，且 `system` 会变成 `[{type:"text",...}]`
+块数组（不这样挂不上断点）。
 
 已知细节：anthropic 整个请求最多 4 个断点，且 `system` + `tools` + `messages` 共用这 4 个
 名额。所以中间件会先数一遍已有的断点，**已经 4 个就不再争加**（不会把别人的断点挤掉，
-也不会发一个会被 API 拒绝的请求）。`{"cache": false}` 可以完全关掉。
+也不会发一个会被 API 拒绝的请求）。
 
 ---
 
@@ -297,9 +300,10 @@ node scripts/build-payloads.mjs --check  # 只校验产物是否与源一致（C
    provider 尝试会多算一次。
 3. **`onRequest` 拿不到 provider。** 所以"按供应商定向"只能在 `onProvider` 里做，也就意味着
    这条路径必须依赖 body 在 hook 之间的可见性。
-4. **anthropic 的 `system` 会变成块数组。** `cache: true` 且原本没有系统提示词时，
-   `system` 从字符串变成 `[{type:"text",...}]`（不这样没法挂 `cache_control`）。如果你
-   接的第三方"anthropic 兼容"端点只认字符串，把 `cache` 关掉。
+4. **anthropic 的 `system` 会变成块数组。** 仅当 `cache: true` 且原本没有系统提示词时，
+   `system` 从字符串变成 `[{type:"text",...}]`（不这样没法挂 `cache_control`）。`cache`
+   默认关，`system` 保持字符串形态；如果你接的第三方"anthropic 兼容"端点只认字符串，
+   保持默认（或显式 `{"cache": false}`）即可。
 5. **一个请求只注入一次。** 多载荷是拼成整块注入，不是多次插入不同位置。
 6. **没有流式响应层面的能力。** 只改请求 body，不碰响应。
 7. **`prompts/` 的历史遗留文件仍在包里。** 它们不被引用，但确实还在仓库中（见
@@ -411,7 +415,7 @@ behaviour cannot silently cause double injection. If `ctx.state` were not shared
 | `separator` | string | `"\n\n"` | Joiner between payloads |
 | `override` | bool | `true` | Inject even when a system prompt already exists |
 | `position` | `"prepend"`\/`"append"` | `"prepend"` | Before or after an existing system prompt |
-| `cache` | bool | `true` | Attach an anthropic `cache_control` breakpoint (max 4, never fights for one) |
+| `cache` | bool | `false` | anthropic `cache_control` breakpoint (max 4, never fights for one). **Off by default**: `system` stays a string for best compatibility; explicit `{"cache": true}` enables it (block array + breakpoint) |
 | `custom` | `[{id,name,text}]` | `[]` | Custom payloads written by the control page |
 
 Filter order is fixed: `enabled` → agent → model → provider.
@@ -432,10 +436,11 @@ including its provenance, licensing and lawful use.
 
 The control page runs in a `sandbox="allow-scripts"` iframe with no network and no storage,
 so custom payloads live in `options.custom` (i.e. `plugins.json`) and cannot be read from or
-written to files. With `cache: true`, `body.system` becomes a text-block array when a request
-had no system prompt (required to carry `cache_control`) — set `cache: false` for strict
-Anthropic-compatible endpoints that only accept a string. One injection per request: multiple
-payloads are joined into a single block. Request bodies only; responses are untouched.
+written to files. `cache` is **off by default**, so `body.system` keeps its string form for best
+compatibility; with `cache: true` it becomes a text-block array when a request had no system
+prompt (required to carry `cache_control`) — keep it off for strict Anthropic-compatible
+endpoints that only accept a string. One injection per request: multiple payloads are joined
+into a single block. Request bodies only; responses are untouched.
 
 ### Credits
 

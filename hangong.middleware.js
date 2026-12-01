@@ -36,7 +36,7 @@
 //   {"separator": "\n\n"}         多载荷之间的连接符
 //   {"override": false}           请求里已有系统提示词时不注入
 //   {"position": "append"}        追加到已有系统提示词之后（默认 prepend）
-//   {"cache": false}              不写 anthropic 的 cache_control 断点
+//   {"cache": true}               给 anthropic 的注入块挂 cache_control 断点（默认关）
 //
 // 过滤器顺序固定：enabled → agent → model → provider。
 
@@ -201,7 +201,10 @@ function makePlan(body, ctx) {
     block: block,
     override: o.override !== false,
     prepend: o.position !== "append",
-    cache: o.cache !== false,
+    // cache 默认关闭，只有显式 true 才开：开的时候 anthropic 的 system 会从字符串
+    // 变成块数组（不这样挂不上 cache_control），第三方 anthropic 兼容端点不一定
+    // 都吃块数组。默认字符串形态，兼容性最好；要断点再显式 {"cache": true}。
+    cache: o.cache === true,
     protocol: protocol,
   }
 }

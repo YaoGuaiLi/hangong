@@ -87,9 +87,9 @@ const SCHEMA = [
     options: [["prepend", "最前面"], ["append", "最后面"]],
   },
   {
-    key: "cache", type: "bool", def: true,
+    key: "cache", type: "bool", def: false,
     label: "anthropic 缓存断点",
-    hint: "开：anthropic 协议下给注入块挂 cache_control（上限 4 个断点，已有 4 个就不再争加）。关：不挂断点，system 保持字符串形态，兼容性最好。",
+    hint: "默认关：不挂断点，system 保持字符串形态，兼容性最好。开：anthropic 协议下给注入块挂 cache_control（上限 4 个断点，已有 4 个就不再争加），system 会变成块数组——第三方 anthropic 兼容端点不一定都吃块数组。",
   },
   {
     key: "custom", type: "custom", def: [],

@@ -383,8 +383,14 @@ t("anthropic → body.system（cache 关时为字符串）", () => {
   assert.ok(r.body.system.indexOf(MARKER) === 0)
 })
 
-t("anthropic → cache 开时为块数组（便于挂断点）", () => {
+t("anthropic → 不写 cache（默认关）时为字符串形态", () => {
   const r = request({ model: "x", messages: [] }, { selected: SEL })
+  assert.equal(typeof r.body.system, "string")
+  assert.ok(r.body.system.indexOf(MARKER) === 0)
+})
+
+t("anthropic → cache 开时为块数组（便于挂断点）", () => {
+  const r = request({ model: "x", messages: [] }, { selected: SEL, cache: true })
   assert.ok(Array.isArray(r.body.system))
   assert.ok(r.body.system[0].text.indexOf(MARKER) === 0)
 })
@@ -538,7 +544,7 @@ t("两个 hook 都跑过的 body 只留一个标记（端到端）", () => {
 console.log("\n[anthropic cache_control 断点]")
 
 t("空 system + cache 开启 → 块形态并挂 cache_control", () => {
-  const r = request({ model: "x" }, { selected: SEL })
+  const r = request({ model: "x" }, { selected: SEL, cache: true })
   assert.ok(Array.isArray(r.body.system))
   assert.deepEqual(r.body.system[0].cache_control, { type: "ephemeral" })
 })
@@ -549,8 +555,14 @@ t("cache:false → 回退成字符串，无 cache_control", () => {
   assert.equal(JSON.stringify(r.body).indexOf("cache_control"), -1)
 })
 
+t("cache 未设置（默认关）→ 字符串形态，无 cache_control", () => {
+  const r = request({ model: "x" }, { selected: SEL })
+  assert.equal(typeof r.body.system, "string")
+  assert.equal(JSON.stringify(r.body).indexOf("cache_control"), -1)
+})
+
 t("块数组形态插入时挂 cache_control", () => {
-  const r = request({ system: [{ type: "text", text: "ORIG" }], model: "x" }, { selected: SEL })
+  const r = request({ system: [{ type: "text", text: "ORIG" }], model: "x" }, { selected: SEL, cache: true })
   assert.deepEqual(r.body.system[0].cache_control, { type: "ephemeral" })
 })
 
@@ -563,7 +575,7 @@ t("已有 3 个断点 → 还能加第 4 个", () => {
     tools: [{ name: "t", cache_control: { type: "ephemeral" } }],
     model: "x",
   }
-  const r = request(body, { selected: SEL })
+  const r = request(body, { selected: SEL, cache: true })
   assert.deepEqual(r.body.system[0].cache_control, { type: "ephemeral" })
 })
 
@@ -577,7 +589,7 @@ t("已有 4 个断点 → 不再争加第 5 个", () => {
     tools: [{ name: "t", cache_control: { type: "ephemeral" } }],
     model: "x",
   }
-  const r = request(body, { selected: SEL })
+  const r = request(body, { selected: SEL, cache: true })
   const injected = r.body.system[0]
   assert.ok(injected.text.indexOf(MARKER) === 0)
   assert.equal(injected.cache_control, undefined, "预算已满，不应加断点")
