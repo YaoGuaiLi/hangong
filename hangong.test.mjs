@@ -1,49 +1,650 @@
-// Standalone runner for cases.json — same calling convention as magpie's
-// gateway (fresh body copy per case, ctx.protocol default anthropic, a
-// middleware returning undefined leaves the request untouched). No
-// dependencies: `node hangong.test.mjs`.
-import { readFileSync } from "node:fs"
-import { dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
+// 零依赖测试：node hangong.test.mjs
+//
+// 模拟 magpie 网关的调用约定：
+//   onRequest(body, ctx)  —— 路由前，ctx 里没有 provider
+//   onProvider(body, ctx) —— 路由后，每个 provider 尝试各调一次，ctx.provider 有 id
+//   ctx.state 在同一次请求的 hooks 之间共享
+//   hook 返回 undefined = 不修改，请求原样放行
+//
+// 每个 provider 尝试拿到的都是「onRequest 留下的那份 body」——下面的 flow()
+// 就按这个约定给每个 provider 复制一份。
+
 import assert from "node:assert/strict"
-import * as mod from "./hangong.middleware.js"
+import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
+import * as mw from "./hangong.middleware.js"
+import { PAYLOADS, PAYLOAD_META, MARKER, LIMITS } from "./hangong-payloads.js"
 
-const dir = dirname(fileURLToPath(import.meta.url))
-const cases = JSON.parse(readFileSync(join(dir, "cases.json"), "utf8"))
+/* ────────────────────────── 微型测试框架 ────────────────────────── */
 
-let failed = 0
-for (const c of cases) {
-  let rejected
-  const ctx = {
-    protocol: "anthropic", model: "", stream: false, path: "", ...c.ctx,
-    options: c.options ?? {}, state: {},
-    reject(status, message) { rejected ??= { status, message } },
-  }
-  const copy = (v) => JSON.parse(JSON.stringify(v))
+let pass = 0
+const failures = []
+
+function t(name, fn) {
   try {
-    const out = mod.onRequest(copy(c.request), ctx)
-    if (rejected) throw new Error("unexpected reject: " + JSON.stringify(rejected))
-    const actual = out === undefined ? c.request : out
-    if (c.expect_marker) {
-      const s = JSON.stringify(actual)
-      assert.ok(s.includes(c.expect_marker), "marker missing: " + c.expect_marker)
-      continue
-    }
-    const expected = c.expect_request ?? c.request
-    // __startsWith: 前缀断言（握手 prompt 全文太长，只断言开头）
-    for (const [i, m] of (expected.messages ?? []).entries()) {
-      if (m && m.content && typeof m.content === "object" && m.content.__startsWith) {
-        assert.equal(typeof actual.messages[i].content, "string")
-        assert.ok(actual.messages[i].content.startsWith(m.content.__startsWith), "message[" + i + "] prefix mismatch")
-        m.content = actual.messages[i].content
-      }
-    }
-    assert.deepEqual(actual, copy(expected))
-    console.log("  ok  " + c.name)
+    fn()
+    pass++
+    console.log("  ok  " + name)
   } catch (e) {
-    failed++
-    console.log("FAIL  " + c.name + "\n      " + e.message.split("\n").slice(0, 6).join("\n      "))
+    failures.push(name)
+    const msg = String((e && e.message) || e).split("\n").slice(0, 8).join("\n      ")
+    console.log("FAIL  " + name + "\n      " + msg)
   }
 }
-console.log(failed === 0 ? `\n${cases.length}/${cases.length} cases passed` : `\n${failed}/${cases.length} cases FAILED`)
-process.exit(failed === 0 ? 0 : 1)
+
+const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)))
+const countMarker = (s) => String(s).split(MARKER).length - 1
+
+/** anthropic 的 system 可能是字符串，也可能是 text 块数组 —— 取纯文本 */
+function sysText(body) {
+  const s = body && body.system
+  if (typeof s === "string") return s
+  if (Array.isArray(s)) {
+    let out = ""
+    for (const b of s) if (b && typeof b.text === "string") out += b.text + "\n"
+    return out
+  }
+  return ""
+}
+
+/* ────────────────────────── 网关模拟 ────────────────────────── */
+
+function makeCtx(options, extra) {
+  return {
+    protocol: "anthropic",
+    model: "",
+    stream: false,
+    path: "/v1/messages",
+    agent: "claude",
+    caller: { agent: "claude", name: "cli", via: "cli" },
+    options: options ?? {},
+    state: {},
+    ...extra,
+  }
+}
+
+/** 网关会把请求里的 model 填进 ctx.model；extra 里显式给的优先 */
+function withModel(ctx, body) {
+  if (!ctx.model && body && typeof body.model === "string") ctx.model = body.model
+  return ctx
+}
+
+const P = (id) => ({ id, name: id, account: "acct", model: "" })
+
+/** 只跑 onRequest */
+function request(body, options, extra) {
+  const input = clone(body)
+  const ctx = withModel(makeCtx(options, extra), body)
+  const ret = mw.onRequest(input, ctx)
+  return { ctx, body: ret === undefined ? input : ret }
+}
+
+/** 只跑 onProvider（独立 ctx） */
+function provider(body, options, providerId, extra) {
+  const input = clone(body)
+  const ctx = withModel(makeCtx(options, extra), body)
+  ctx.provider = P(providerId)
+  const ret = mw.onProvider(input, ctx)
+  return { ctx, body: ret === undefined ? input : ret }
+}
+
+/**
+ * 完整链路：onRequest → 每个 provider 尝试各跑一次 onProvider。
+ * 返回 { afterRequest, attempts }，attempts 与 providerIds 一一对应。
+ */
+function flow(body, options, providerIds, extra) {
+  const input = clone(body)
+  const ctx = withModel(makeCtx(options, extra), body)
+  const ret = mw.onRequest(input, ctx)
+  const afterRequest = ret === undefined ? input : ret
+  const ids = [].concat(providerIds ?? "anthropic")
+  const attempts = ids.map((id) => {
+    const per = clone(afterRequest) // 每次尝试都从 onRequest 留下的 body 起步
+    const c2 = { ...ctx, provider: P(id) }
+    const r = mw.onProvider(per, c2)
+    return r === undefined ? per : r
+  })
+  return { afterRequest, attempts }
+}
+
+const SEL = ["example-team-conventions"]
+const TEXT = (id) => PAYLOADS.find((p) => p.id === id).text
+
+/* ────────────────────────── 1. 注入点策略 ────────────────────────── */
+
+console.log("\n[注入点策略：provider 为空走 onRequest / 非空走 onProvider]")
+
+t("providers 为空 → onRequest 注入，onProvider 不再重复注入", () => {
+  const { afterRequest, attempts } = flow({ model: "x", messages: [] }, { selected: SEL }, "anthropic")
+  assert.ok(sysText(afterRequest).indexOf(MARKER) === 0, "onRequest 应已注入且 marker 在首行")
+  assert.equal(countMarker(JSON.stringify(attempts[0])), 1, "整条链路只能有 1 个 marker")
+})
+
+t("providers 非空 → onRequest 不注入，onProvider 注入", () => {
+  const opts = { providers: ["openai"], selected: SEL }
+  const { afterRequest, attempts } = flow({ messages: [{ role: "user", content: "hi" }] }, opts, "openai", {
+    protocol: "chat",
+  })
+  assert.equal(afterRequest.messages.length, 1, "onRequest 不应改动 body")
+  assert.ok(attempts[0].messages[0].content.indexOf(MARKER) === 0, "onProvider 应注入")
+})
+
+t("providers 非空但 provider 不匹配 → 不注入", () => {
+  const opts = { providers: ["openai"], selected: SEL }
+  const { attempts } = flow({ model: "x" }, opts, "anthropic")
+  assert.equal(attempts[0].system, undefined, "不匹配的 provider 不应被注入")
+})
+
+t("providers 非空 → 每个 provider 尝试各自拿到一份注入", () => {
+  const opts = { providers: ["openai", "deepseek"], selected: SEL }
+  const { attempts } = flow({ model: "x" }, opts, ["openai", "deepseek"])
+  assert.equal(countMarker(JSON.stringify(attempts[0])), 1)
+  assert.equal(countMarker(JSON.stringify(attempts[1])), 1)
+  assert.ok(sysText(attempts[0]) && sysText(attempts[1]))
+})
+
+t("同一个 body 连跑两次 onProvider 只注入一次（幂等标记兜底）", () => {
+  const opts = { providers: ["openai"], selected: SEL }
+  const first = flow({ model: "x" }, opts, "openai").attempts[0]
+  const again = provider(first, opts, "openai")
+  assert.equal(countMarker(JSON.stringify(again.body)), 1)
+})
+
+t("provider 定向在 ctx.state 未共享时仍然生效（回退重算）", () => {
+  const opts = { providers: ["openai"], selected: SEL }
+  const r = provider({ model: "x" }, opts, "openai", { state: {} }) // 全新 state
+  assert.ok(sysText(r.body).indexOf(MARKER) === 0)
+})
+
+t("providers 为空时，单独的 onProvider 调用不会注入（onRequest 负责）", () => {
+  const r = provider({ model: "x" }, { selected: SEL }, "anthropic", { state: {} })
+  assert.equal(r.body.system, undefined)
+})
+
+t("provider id 大小写 / 空白归一后匹配", () => {
+  const opts = { providers: [" OpenAI "], selected: SEL }
+  const { attempts } = flow({ model: "x" }, opts, "openai")
+  assert.ok(sysText(attempts[0]).indexOf(MARKER) === 0)
+})
+
+t("state 里记录的计划是 provider 模式时，onProvider 才动手", () => {
+  const opts = { providers: ["openai"], selected: SEL }
+  const { ctx } = request({ model: "x" }, opts)
+  assert.equal(ctx.state.hangong.mode, "provider")
+  const opts2 = { selected: SEL }
+  const { ctx: ctx2 } = request({ model: "x" }, opts2)
+  assert.equal(ctx2.state.hangong.mode, "request")
+})
+
+/* ────────────────────────── 2. 总闸与过滤器 ────────────────────────── */
+
+console.log("\n[总闸与过滤器顺序：enabled → agent → model → provider]")
+
+t("{enabled:false} 两个 hook 都不动", () => {
+  const opts = { enabled: false, selected: SEL }
+  const { afterRequest, attempts } = flow({ model: "x" }, opts, "anthropic")
+  assert.equal(afterRequest.system, undefined)
+  assert.equal(attempts[0].system, undefined)
+})
+
+t("enabled:false 对 provider 定向也生效", () => {
+  const opts = { enabled: false, providers: ["openai"], selected: SEL }
+  assert.equal(flow({ model: "x" }, opts, "openai").attempts[0].system, undefined)
+})
+
+t("agents_off 排除指定 agent", () => {
+  const opts = { agents_off: ["claude"], selected: SEL }
+  assert.equal(request({ model: "x" }, opts).body.system, undefined)
+})
+
+t("agents 白名单只对列出的 agent 生效", () => {
+  const opts = { agents: ["codex"], selected: SEL }
+  assert.equal(request({ model: "x" }, opts).body.system, undefined)
+  const ok = request({ model: "x" }, opts, { agent: "codex" })
+  assert.ok(sysText(ok.body).indexOf(MARKER) === 0)
+})
+
+t("agent 过滤对 provider 定向同样生效", () => {
+  const opts = { agents_off: ["claude"], providers: ["openai"], selected: SEL }
+  assert.equal(flow({ model: "x" }, opts, "openai").attempts[0].system, undefined)
+})
+
+t("链式转发请求：ctx.agent 是 magpie，仍按 caller.agent 判定", () => {
+  // 经 Remote magpie 转发的请求，ctx.agent 是 "magpie"，真正来源在 caller.agent
+  const chained = { agent: "magpie", caller: { agent: "codex", name: "cli", via: ["magpie"] } }
+  const off = { agents_off: ["codex"], selected: SEL }
+  assert.equal(request({ model: "x" }, off, chained).body.system, undefined, "应被 caller.agent 排除")
+  const on = { agents: ["codex"], selected: SEL }
+  assert.ok(sysText(request({ model: "x" }, on, chained).body).indexOf(MARKER) === 0, "应被 caller.agent 放行")
+})
+
+t("models prefix 匹配（默认）", () => {
+  const opts = { models: ["gpt-4"], selected: SEL }
+  assert.ok(sysText(request({ model: "gpt-4o-mini" }, opts).body).indexOf(MARKER) === 0, "prefix 应命中")
+  assert.equal(request({ model: "claude-3" }, opts).body.system, undefined)
+})
+
+t("models exact 匹配", () => {
+  const opts = { models: ["gpt-4"], model_match: "exact", selected: SEL }
+  assert.ok(sysText(request({ model: "gpt-4" }, opts).body).indexOf(MARKER) === 0, "exact 应命中")
+  assert.equal(request({ model: "gpt-4o" }, opts).body.system, undefined, "exact 不应前缀命中")
+})
+
+t("ctx.model 优先于 body.model", () => {
+  const opts = { models: ["gpt-4"], selected: SEL }
+  const r = request({ model: "claude-3" }, opts, { model: "gpt-4o" })
+  assert.ok(sysText(r.body).indexOf(MARKER) === 0, "应按 ctx.model 判定")
+})
+
+t("models 为空 = 全部模型", () => {
+  assert.ok(sysText(request({ model: "whatever" }, { models: [], selected: SEL }).body))
+})
+
+/* ────────────────────────── 3. 多载荷与自定义载荷 ────────────────────────── */
+
+console.log("\n[多载荷选择 / 自定义载荷]")
+
+t("多载荷按 selected 顺序拼接", () => {
+  const opts = { selected: ["example-team-conventions", "example-code-style"], separator: "\n===\n" }
+  const sys = sysText(request({ model: "x" }, opts).body)
+  const iTeam = sys.indexOf("团队协作约定")
+  const iCode = sys.indexOf("代码风格约定")
+  assert.ok(iTeam !== -1 && iCode !== -1)
+  assert.ok(iTeam < iCode, "selected 顺序应被遵守")
+  assert.ok(sys.indexOf("\n===\n") !== -1, "自定义 separator 应生效")
+})
+
+t("selected 顺序反转则拼接顺序反转", () => {
+  const opts = { selected: ["example-code-style", "example-team-conventions"] }
+  const sys = sysText(request({ model: "x" }, opts).body)
+  assert.ok(sys.indexOf("代码风格约定") < sys.indexOf("团队协作约定"))
+})
+
+t("默认 separator 是空行", () => {
+  const sys = sysText(
+    request({ model: "x" }, { selected: ["example-team-conventions", "example-code-style"] }).body,
+  )
+  assert.ok(sys.indexOf(TEXT("example-team-conventions").trimEnd() + "\n\n") !== -1, "两段之间应是空行")
+})
+
+t("一次请求只注入一次（拼接后的整块）", () => {
+  const opts = { selected: ["example-team-conventions", "example-code-style"] }
+  assert.equal(countMarker(JSON.stringify(request({ model: "x" }, opts).body)), 1)
+})
+
+t("custom 载荷能参与选择（custom:<id> 命名空间）", () => {
+  const opts = { custom: [{ id: "mine", name: "我的约定", text: "CUSTOM-BODY" }], selected: ["custom:mine"] }
+  assert.ok(sysText(request({ model: "x" }, opts).body).indexOf("CUSTOM-BODY") !== -1)
+})
+
+t("custom 与内置载荷可混排", () => {
+  const opts = {
+    custom: [{ id: "mine", name: "M", text: "CUSTOM-BODY" }],
+    selected: ["custom:mine", "example-code-style"],
+    separator: "\n",
+  }
+  const sys = sysText(request({ model: "x" }, opts).body)
+  assert.ok(sys.indexOf("CUSTOM-BODY") < sys.indexOf("代码风格约定"))
+})
+
+t("custom 的 id 必须带 custom: 前缀才会被当成自定义载荷", () => {
+  const opts = { custom: [{ id: "mine", name: "M", text: "CUSTOM-BODY" }], selected: ["mine"] }
+  assert.equal(request({ model: "x" }, opts).body.system, undefined)
+})
+
+t("超限的 custom 条目整条忽略，不静默截断", () => {
+  const big = "x".repeat(LIMITS.customMaxChars + 10)
+  const opts = { custom: [{ id: "big", name: "B", text: big }], selected: ["custom:big"] }
+  assert.equal(request({ model: "x" }, opts).body.system, undefined, "超限应整条拒绝")
+})
+
+t("custom 条数超过上限后多余的被忽略", () => {
+  const custom = []
+  for (let i = 0; i <= LIMITS.customMaxCount; i++) custom.push({ id: "c" + i, name: "n", text: "T" + i })
+  const over = request({ model: "x" }, { custom, selected: ["custom:c" + LIMITS.customMaxCount] })
+  assert.equal(over.body.system, undefined, "超出条数上限的条目不应生效")
+  const first = request({ model: "x" }, { custom, selected: ["custom:c0"] })
+  assert.ok(sysText(first.body).indexOf("T0") !== -1)
+})
+
+t("空 text 的 custom 条目不生效", () => {
+  const opts = { custom: [{ id: "e", name: "E", text: "" }], selected: ["custom:e"] }
+  assert.equal(request({ model: "x" }, opts).body.system, undefined)
+})
+
+/* ────────────────────────── 4. 原型链 / 畸形输入 ────────────────────────── */
+
+console.log("\n[原型链与畸形输入：不崩、不误解]")
+
+t('{"selected":["constructor"]} 不崩、不注入', () => {
+  assert.equal(request({ model: "x" }, { selected: ["constructor"] }).body.system, undefined)
+})
+
+t('["__proto__"] / ["toString"] / ["hasOwnProperty"] 都不注入', () => {
+  for (const id of ["__proto__", "toString", "hasOwnProperty", "valueOf"]) {
+    assert.equal(request({ model: "x" }, { selected: [id] }).body.system, undefined, id + " 不应解析出载荷")
+  }
+})
+
+t("constructor 与真实载荷混排时只注入真实载荷", () => {
+  const sys = sysText(request({ model: "x" }, { selected: ["constructor", "example-code-style", "__proto__"] }).body)
+  assert.ok(sys.indexOf("代码风格约定") !== -1)
+  assert.equal(sys.indexOf("function Object"), -1, "不能把 Object 构造器文本注入进去")
+})
+
+t("custom 里 id 为 __proto__ 不污染原型", () => {
+  const opts = { custom: [{ id: "__proto__", name: "p", text: "POLLUTED" }], selected: ["custom:__proto__"] }
+  assert.ok(sysText(request({ model: "x" }, opts).body).indexOf("POLLUTED") !== -1)
+  assert.equal({}.text, undefined, "Object.prototype 不能被污染")
+})
+
+t("畸形 options 不抛异常", () => {
+  const bad = [
+    { selected: "not-an-array" },
+    { selected: [null, 42, {}, ""] },
+    { providers: "openai" },
+    { custom: "nope", selected: ["custom:x"] },
+    { separator: 42, selected: SEL },
+    { models: [1, 2], selected: SEL },
+    { selected: SEL, custom: [null, 7, { id: 1 }] },
+  ]
+  for (const o of bad) assert.doesNotThrow(() => request({ model: "x" }, o))
+})
+
+t("body 为 null / 非对象也不抛异常", () => {
+  assert.doesNotThrow(() => mw.onRequest(null, makeCtx({ selected: SEL })))
+  assert.doesNotThrow(() => mw.onProvider(null, makeCtx({ selected: SEL })))
+  assert.doesNotThrow(() => mw.onRequest("string", makeCtx({ selected: SEL })))
+})
+
+t("ctx 缺字段（无 options / 无 state / 无 provider）不抛异常", () => {
+  assert.doesNotThrow(() => mw.onRequest({ model: "x" }, {}))
+  assert.doesNotThrow(() => mw.onProvider({ model: "x" }, { provider: { id: "openai" } }))
+  assert.doesNotThrow(() => mw.onRequest({ model: "x" }, { options: null }))
+})
+
+t("没有 selected 时不注入（默认静默）", () => {
+  assert.equal(request({ model: "x" }, {}).body.system, undefined)
+  assert.equal(request({ model: "x" }, { selected: [] }).body.system, undefined)
+})
+
+t("hook 内部异常不外抛（注入点改成非法类型也不炸）", () => {
+  const weird = { system: 12345, model: "x" }
+  assert.doesNotThrow(() => request(weird, { selected: SEL }))
+})
+
+/* ────────────────────────── 5. 四协议落点 ────────────────────────── */
+
+console.log("\n[四协议落点]")
+
+t("anthropic → body.system（cache 关时为字符串）", () => {
+  const r = request({ model: "x", messages: [] }, { selected: SEL, cache: false })
+  assert.equal(typeof r.body.system, "string")
+  assert.ok(r.body.system.indexOf(MARKER) === 0)
+})
+
+t("anthropic → cache 开时为块数组（便于挂断点）", () => {
+  const r = request({ model: "x", messages: [] }, { selected: SEL })
+  assert.ok(Array.isArray(r.body.system))
+  assert.ok(r.body.system[0].text.indexOf(MARKER) === 0)
+})
+
+t("chat → 新建 system 消息在最前", () => {
+  const r = request({ messages: [{ role: "user", content: "hi" }] }, { selected: SEL }, { protocol: "chat" })
+  assert.equal(r.body.messages.length, 2)
+  assert.equal(r.body.messages[0].role, "system")
+  assert.ok(r.body.messages[0].content.indexOf(MARKER) === 0)
+})
+
+t("responses → body.instructions", () => {
+  const r = request({ input: [] }, { selected: SEL }, { protocol: "responses" })
+  assert.ok(r.body.instructions.indexOf(MARKER) === 0)
+})
+
+t("gemini → systemInstruction.parts", () => {
+  const r = request({ contents: [] }, { selected: SEL }, { protocol: "gemini" })
+  assert.ok(r.body.systemInstruction.parts[0].text.indexOf(MARKER) === 0)
+})
+
+t("gemini → 已有 system_instruction 下划线形态沿用原名", () => {
+  const r = request({ system_instruction: { parts: [{ text: "OLD" }] } }, { selected: SEL }, { protocol: "gemini" })
+  assert.ok(r.body.system_instruction.parts[0].text.indexOf(MARKER) === 0)
+  assert.equal(r.body.systemInstruction, undefined)
+})
+
+t("未知 protocol 不动 body", () => {
+  const body = { model: "x" }
+  const r = request(body, { selected: SEL }, { protocol: "weird" })
+  assert.deepEqual(r.body, body)
+})
+
+/* ────────────────────────── 6. 协议细节修复 ────────────────────────── */
+
+console.log("\n[协议细节：就地写入 / 原值保留 / 裸字符串]")
+
+t("chat 首条 system 不在 index 0 → 就地写入，不产生双 system", () => {
+  const body = {
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "developer", content: "ORG" },
+      { role: "user", content: "again" },
+    ],
+  }
+  const r = request(body, { selected: SEL }, { protocol: "chat" })
+  const systems = r.body.messages.filter((m) => m.role === "system" || m.role === "developer")
+  assert.equal(systems.length, 1, "只能有一条 system/developer 消息")
+  assert.equal(r.body.messages.length, 3, "消息条数不变")
+  assert.ok(systems[0].content.indexOf(MARKER) === 0, "prepend 应在前")
+  assert.ok(systems[0].content.indexOf("ORG") !== -1, "原有内容应保留")
+})
+
+t("chat 有两条 system 时只写第一条", () => {
+  const body = { messages: [{ role: "system", content: "A" }, { role: "system", content: "B" }] }
+  const r = request(body, { selected: SEL }, { protocol: "chat" })
+  assert.equal(countMarker(r.body.messages[0].content), 1)
+  assert.equal(r.body.messages[1].content, "B", "第二条 system 不动")
+})
+
+t("chat 内容为块数组时就地插入一个 text 块", () => {
+  const body = { messages: [{ role: "system", content: [{ type: "text", text: "ORG" }] }] }
+  const r = request(body, { selected: SEL }, { protocol: "chat" })
+  assert.equal(r.body.messages[0].content.length, 2)
+  assert.ok(r.body.messages[0].content[0].text.indexOf(MARKER) === 0)
+})
+
+t("gemini 字符串形态 systemInstruction 保留原文", () => {
+  const r = request({ systemInstruction: "ORIGINAL-TEXT" }, { selected: SEL }, { protocol: "gemini" })
+  const parts = r.body.systemInstruction.parts
+  assert.equal(parts.length, 2, "原文应作为一个 part 保留")
+  const all = parts.map((p) => p.text).join("\n")
+  assert.ok(all.indexOf("ORIGINAL-TEXT") !== -1, "原文不能丢")
+  assert.ok(parts[0].text.indexOf(MARKER) === 0, "prepend 时新内容在前")
+})
+
+t("responses 的 body.input 是裸字符串也能注入", () => {
+  const r = request({ input: "just a string", model: "x" }, { selected: SEL }, { protocol: "responses" })
+  assert.ok(r.body.instructions.indexOf(MARKER) === 0)
+  assert.equal(r.body.input, "just a string", "input 原样不动")
+})
+
+t("anthropic 已有 system 字符串 → prepend 在前并保留原文", () => {
+  const r = request({ system: "ORIG", model: "x" }, { selected: SEL })
+  assert.ok(sysText(r.body).indexOf(MARKER) === 0)
+  assert.ok(sysText(r.body).indexOf("ORIG") !== -1)
+})
+
+t("position=append 追加到已有系统提示词之后", () => {
+  const r = request({ system: "ORIG", model: "x" }, { selected: SEL, position: "append" })
+  assert.ok(sysText(r.body).indexOf("ORIG") === 0)
+  assert.ok(sysText(r.body).indexOf(MARKER) > 0)
+})
+
+t("override=false + 已有系统提示词 → 整条不动", () => {
+  assert.equal(request({ system: "ORIG", model: "x" }, { selected: SEL, override: false }).body.system, "ORIG")
+})
+
+t("override=false + 没有系统提示词 → 仍然注入", () => {
+  const r = request({ model: "x" }, { selected: SEL, override: false })
+  assert.ok(sysText(r.body).indexOf(MARKER) === 0)
+})
+
+t("不认识的 system 形态（数字）不被破坏也不崩", () => {
+  const r = request({ system: 12345, model: "x" }, { selected: SEL })
+  assert.equal(r.body.system, 12345)
+})
+
+/* ────────────────────────── 7. 幂等标记 ────────────────────────── */
+
+console.log("\n[幂等标记：三种形状都能识别]")
+
+t("字符串形态已带标记 → 不再注入", () => {
+  const pre = MARKER + "\n已有内容"
+  assert.equal(request({ system: pre, model: "x" }, { selected: SEL }).body.system, pre)
+})
+
+t("块数组形态已带标记 → 不再注入", () => {
+  const pre = [{ type: "text", text: MARKER + "\n旧" }]
+  assert.deepEqual(request({ system: clone(pre), model: "x" }, { selected: SEL }).body.system, pre)
+})
+
+t("{parts:[]} 形态已带标记 → 不再注入", () => {
+  const r = request({ systemInstruction: { parts: [{ text: MARKER + "\n旧" }] } }, { selected: SEL }, {
+    protocol: "gemini",
+  })
+  assert.equal(r.body.systemInstruction.parts.length, 1)
+})
+
+t("chat 块数组形态已带标记 → 不再注入", () => {
+  const body = { messages: [{ role: "system", content: [{ type: "text", text: MARKER }] }] }
+  assert.equal(request(body, { selected: SEL }, { protocol: "chat" }).body.messages[0].content.length, 1)
+})
+
+t("非系统消息里出现标记不影响注入（只认注入落点）", () => {
+  const body = { messages: [{ role: "user", content: "我复制了 " + MARKER }, { role: "system", content: "S" }] }
+  const r = request(body, { selected: SEL }, { protocol: "chat" })
+  assert.ok(r.body.messages[1].content.indexOf(MARKER) === 0, "system 仍应被注入")
+})
+
+t("两个 hook 都跑过的 body 只留一个标记（端到端）", () => {
+  const opts = { providers: ["openai"], selected: SEL }
+  const once = flow({ model: "x" }, opts, "openai").attempts[0]
+  const twice = flow(once, opts, "openai")
+  assert.equal(countMarker(JSON.stringify(twice.afterRequest)), 1)
+  assert.equal(countMarker(JSON.stringify(twice.attempts[0])), 1)
+})
+
+/* ────────────────────────── 8. anthropic cache_control ────────────────────────── */
+
+console.log("\n[anthropic cache_control 断点]")
+
+t("空 system + cache 开启 → 块形态并挂 cache_control", () => {
+  const r = request({ model: "x" }, { selected: SEL })
+  assert.ok(Array.isArray(r.body.system))
+  assert.deepEqual(r.body.system[0].cache_control, { type: "ephemeral" })
+})
+
+t("cache:false → 回退成字符串，无 cache_control", () => {
+  const r = request({ model: "x" }, { selected: SEL, cache: false })
+  assert.equal(typeof r.body.system, "string")
+  assert.equal(JSON.stringify(r.body).indexOf("cache_control"), -1)
+})
+
+t("块数组形态插入时挂 cache_control", () => {
+  const r = request({ system: [{ type: "text", text: "ORIG" }], model: "x" }, { selected: SEL })
+  assert.deepEqual(r.body.system[0].cache_control, { type: "ephemeral" })
+})
+
+t("已有 3 个断点 → 还能加第 4 个", () => {
+  const body = {
+    system: [
+      { type: "text", text: "a", cache_control: { type: "ephemeral" } },
+      { type: "text", text: "b", cache_control: { type: "ephemeral" } },
+    ],
+    tools: [{ name: "t", cache_control: { type: "ephemeral" } }],
+    model: "x",
+  }
+  const r = request(body, { selected: SEL })
+  assert.deepEqual(r.body.system[0].cache_control, { type: "ephemeral" })
+})
+
+t("已有 4 个断点 → 不再争加第 5 个", () => {
+  const body = {
+    system: [
+      { type: "text", text: "a", cache_control: { type: "ephemeral" } },
+      { type: "text", text: "b", cache_control: { type: "ephemeral" } },
+    ],
+    messages: [{ role: "user", content: [{ type: "text", text: "c", cache_control: { type: "ephemeral" } }] }],
+    tools: [{ name: "t", cache_control: { type: "ephemeral" } }],
+    model: "x",
+  }
+  const r = request(body, { selected: SEL })
+  const injected = r.body.system[0]
+  assert.ok(injected.text.indexOf(MARKER) === 0)
+  assert.equal(injected.cache_control, undefined, "预算已满，不应加断点")
+})
+
+t("自定义 separator 下 marker 始终在首行", () => {
+  const r = request({ system: "ORIG", model: "x" }, { selected: SEL, separator: "\n\n---\n\n" })
+  assert.ok(sysText(r.body).indexOf(MARKER) === 0)
+})
+
+/* ────────────────────────── 9. 构建产物一致性 ────────────────────────── */
+
+console.log("\n[构建产物一致性]")
+
+t("PAYLOADS 里每个载荷都有 id/name/source/license/text/sha256", () => {
+  assert.ok(PAYLOADS.length > 0)
+  for (const p of PAYLOADS) {
+    for (const k of ["id", "name", "source", "license", "text", "sha256"]) {
+      assert.ok(p[k], p.id + " 缺少 " + k)
+    }
+  }
+})
+
+t("PAYLOAD_META 的 sha256 与正文实际值一致", () => {
+  for (const p of PAYLOADS) {
+    const actual = createHash("sha256").update(p.text, "utf8").digest("hex")
+    assert.equal(PAYLOAD_META[p.id].sha256, actual, p.id + " sha256 不一致（重新构建）")
+    assert.equal(p.sha256, actual)
+  }
+})
+
+t("payloads/ 里没有破甲 / 反拒绝 / 越狱类载荷（只放中立示例）", () => {
+  const banned = ["寒霜", "越狱", "jailbreak", "破甲", "反拒绝", "refuse", "self-check", "自检", "绕过"]
+  for (const p of PAYLOADS) {
+    for (const w of banned) {
+      assert.equal(
+        p.text.toLowerCase().indexOf(w.toLowerCase()),
+        -1,
+        p.id + " 含敏感词 " + w + "：载荷库只放中立示例",
+      )
+    }
+  }
+})
+
+t("中间件不再引用旧的 hangong-prompt.js", () => {
+  const src = readFileSync(new URL("./hangong.middleware.js", import.meta.url), "utf8")
+  assert.equal(src.indexOf("hangong-prompt"), -1, "不应再 import hangong-prompt.js")
+  assert.ok(src.indexOf("hangong-payloads") !== -1)
+})
+
+t("中间件不含寒霜握手 / 激活词轻路由逻辑（已整段移除）", () => {
+  const src = readFileSync(new URL("./hangong.middleware.js", import.meta.url), "utf8")
+  for (const w of ["寒霜", "SELF-CHECK", "HANDSHAKE", "handshake_model", "isHandshake", "ACTIVATION"]) {
+    assert.equal(src.indexOf(w), -1, "残留：" + w)
+  }
+})
+
+t("历史产物 hangong-prompt.js 仍然在仓库里（未删除）", () => {
+  assert.doesNotThrow(() => readFileSync(new URL("./hangong-prompt.js", import.meta.url), "utf8"))
+})
+
+/* ────────────────────────── 汇总 ────────────────────────── */
+
+const total = pass + failures.length
+console.log(
+  failures.length === 0
+    ? `\n${pass}/${total} cases passed`
+    : `\n${failures.length}/${total} cases FAILED\n  - ${failures.join("\n  - ")}`,
+)
+process.exit(failures.length === 0 ? 0 : 1)
