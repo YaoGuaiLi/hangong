@@ -102,6 +102,25 @@
   .seg label:has(input:checked) { background: var(--accent); color: var(--accent-ink); }
 
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+
+  /* 卡片式多选（providers / agents）：视图切换 + 卡片 + 自由填写 */
+  .vseg { margin-bottom: 8px; }
+  .tcards { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tcard {
+    font: inherit; font-size: 12.5px; cursor: pointer;
+    border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px;
+    background: var(--bg); color: var(--ink); line-height: 1.5;
+  }
+  .tcard:hover { border-color: var(--accent); color: var(--accent); }
+  .tcard.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .vadd { display: flex; gap: 8px; margin-top: 8px; }
+  .vadd input { flex: 1; min-width: 0; }
+  .vadd button {
+    font: inherit; font-size: 13px; border-radius: 8px; padding: 6px 14px; cursor: pointer;
+    border: 1px solid var(--line); background: var(--panel); color: var(--ink); flex: none;
+  }
+  .vadd button:hover { border-color: var(--accent); color: var(--accent); }
+
   .chip {
     display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px;
     border: 1px solid var(--line); border-radius: 999px; padding: 3px 6px 3px 10px; background: var(--bg);

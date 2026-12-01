@@ -37,7 +37,7 @@ const SCHEMA = [
   {
     key: "providers", type: "providers", def: [],
     label: "供应商定向",
-    hint: "留空 = 全部供应商（在 onRequest 注入，兼容性最好）；选中若干 = 只对它们生效（在 onProvider 用 provider.id 精确匹配后注入）。",
+    hint: "已知供应商点卡片多选；不在清单里的 id 用下面的输入框自由填写（也渲染成卡片）。留空 = 全部供应商（在 onRequest 注入，兼容性最好）；选中若干 = 只对它们生效（在 onProvider 用 provider.id 精确匹配后注入）。",
   },
   {
     key: "selected", type: "payloads", def: [],
@@ -64,14 +64,14 @@ const SCHEMA = [
   {
     key: "agents", type: "list", def: [],
     label: "只对这些 agent 生效",
-    hint: "留空 = 全部 agent。白名单优先于下面的排除表。",
+    hint: "已知 agent 点卡片多选；不在清单里的用下面的输入框自由填写。留空 = 全部 agent。白名单优先于下面的排除表。",
     placeholder: "claude, codex",
     agentList: true,
   },
   {
     key: "agents_off", type: "list", def: [],
     label: "排除这些 agent",
-    hint: "列出的 agent 不注入，其余照常。",
+    hint: "列出的 agent 不注入，其余照常。已知 agent 点卡片多选，不在清单里的用下面的输入框自由填写。",
     placeholder: "codex",
     agentList: true,
   },
@@ -237,6 +237,207 @@ function normalizeCustom(v) {
 const draft = { selected: [], custom: [] }
 const instances = {} // key → { read, write, refresh? }
 
+/* ─────────────────────────── 卡片式多选（providers / agents 共用） ─────────────────────────── */
+
+// 视图偏好只存内存（key → "cards" | "list"）：页面在 sandbox="allow-scripts" 的
+// iframe 里没有 localStorage，刷新回到默认的卡片视图。
+const tagViews = {}
+
+/**
+ * providers（供应商定向）与 agents / agents_off（agentList 字段）共用的卡片式多选：
+ *   卡片视图（默认）：已知 id 渲染成可点卡片，多选，选中态高亮；自由填写的 id 也渲染成卡片
+ *   列表视图：回到旧形态（providers = 多选 select，agents = 逗号输入 + datalist）
+ *   自由填写入口：输入框 + 添加按钮，两种视图都在，加进来的 id 同样渲染成卡片
+ * 选中态存在闭包的 selected 里（单一事实来源，两种视图切换不丢）。
+ */
+function tagField(host, spec) {
+  host.appendChild(labelNode(spec))
+
+  let selected = []
+  const isProviders = spec.type === "providers"
+
+  // 「卡片 / 列表」视图切换
+  const seg = document.createElement("div")
+  seg.className = "seg vseg"
+  for (const [value, label] of [["cards", "卡片"], ["list", "列表"]]) {
+    const l = document.createElement("label")
+    const r = document.createElement("input")
+    r.type = "radio"
+    r.name = "tagview_" + spec.key
+    r.value = value
+    r.checked = (tagViews[spec.key] || "cards") === value
+    const s = document.createElement("span")
+    s.textContent = label
+    l.appendChild(r)
+    l.appendChild(s)
+    r.addEventListener("change", () => {
+      tagViews[spec.key] = r.value
+      render()
+    })
+    seg.appendChild(l)
+  }
+  host.appendChild(seg)
+
+  const viewBox = document.createElement("div")
+  host.appendChild(viewBox)
+
+  // 自由填写入口：输入框 + 添加按钮
+  const addRow = document.createElement("div")
+  addRow.className = "vadd"
+  const addInput = document.createElement("input")
+  addInput.type = "text"
+  addInput.placeholder = isProviders ? "自由填写供应商 id（如 together）" : "自由填写 agent id"
+  const addBtn = document.createElement("button")
+  addBtn.type = "button"
+  addBtn.textContent = "添加"
+  addRow.appendChild(addInput)
+  addRow.appendChild(addBtn)
+  host.appendChild(addRow)
+
+  const note = document.createElement("div")
+  note.className = "empty"
+  host.appendChild(note)
+
+  // 已知清单 + 选中集合里自由填写的 id（手写进 options 的值不静默丢掉）
+  function items() {
+    const out = []
+    const seen = {}
+    if (isProviders) {
+      for (const id of PROVIDER_IDS) {
+        out.push({ id: id, label: id })
+        seen[id] = true
+      }
+    } else {
+      for (const a of AGENTS) {
+        out.push({ id: a.id, label: a.name && a.name !== a.id ? a.name + " · " + a.id : a.id })
+        seen[a.id] = true
+      }
+    }
+    for (const id of selected) {
+      if (!hasOwn(seen, id)) out.push({ id: id, label: id + "（自定义）" })
+    }
+    return out
+  }
+
+  function summary() {
+    const n = selected.length
+    if (isProviders) {
+      note.textContent =
+        n === 0
+          ? "未选择 → 全部供应商，走 onRequest 注入"
+          : "已选 " + n + " 个 → 只对它们生效，走 onProvider 注入"
+    } else if (spec.key === "agents_off") {
+      note.textContent = n === 0 ? "未排除任何 agent" : "已排除 " + n + " 个 agent"
+    } else {
+      note.textContent = n === 0 ? "未选择 → 全部 agent" : "已选 " + n + " 个 → 只对这些 agent 生效"
+    }
+  }
+
+  function toggle(id) {
+    const i = selected.indexOf(id)
+    if (i === -1) selected.push(id)
+    else selected.splice(i, 1)
+    render()
+    onChange()
+  }
+
+  function add() {
+    const id = addInput.value.trim()
+    if (!id) return toast("先填一个 id", "warn")
+    if (selected.indexOf(id) !== -1) return toast("「" + id + "」已经在列表里了", "warn")
+    selected.push(id)
+    addInput.value = ""
+    render()
+    onChange()
+  }
+  addBtn.addEventListener("click", add)
+  addInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault()
+      add()
+    }
+  })
+
+  function renderCards() {
+    viewBox.textContent = ""
+    const wrap = document.createElement("div")
+    wrap.className = "tcards"
+    for (const it of items()) {
+      const on = selected.indexOf(it.id) !== -1
+      const b = document.createElement("button")
+      b.type = "button"
+      b.className = "tcard" + (on ? " on" : "")
+      b.textContent = it.label
+      b.setAttribute("aria-pressed", on ? "true" : "false")
+      b.addEventListener("click", () => toggle(it.id))
+      wrap.appendChild(b)
+    }
+    viewBox.appendChild(wrap)
+  }
+
+  function renderList() {
+    viewBox.textContent = ""
+    if (isProviders) {
+      // 列表视图：旧的多选 select 形态
+      const sel = document.createElement("select")
+      sel.multiple = true
+      sel.size = 8
+      for (const it of items()) {
+        const o = document.createElement("option")
+        o.value = it.id
+        o.textContent = it.label
+        o.selected = selected.indexOf(it.id) !== -1
+        sel.appendChild(o)
+      }
+      sel.addEventListener("change", () => {
+        selected = Array.from(sel.selectedOptions).map((o) => o.value)
+        summary()
+        onChange()
+      })
+      viewBox.appendChild(sel)
+    } else {
+      // 列表视图：旧的逗号分隔输入形态（带已知 agent 建议）
+      const input = document.createElement("input")
+      input.type = "text"
+      if (spec.placeholder) input.placeholder = spec.placeholder
+      if (AGENTS.length) {
+        const dl = document.createElement("datalist")
+        dl.id = "dl_" + spec.key
+        for (const a of AGENTS) {
+          const o = document.createElement("option")
+          o.value = a.id
+          o.label = a.name || a.id
+          dl.appendChild(o)
+        }
+        viewBox.appendChild(dl)
+        input.setAttribute("list", dl.id)
+      }
+      input.value = selected.join(", ")
+      input.addEventListener("input", () => {
+        selected = splitCsv(input.value)
+        summary()
+        onChange()
+      })
+      viewBox.appendChild(input)
+    }
+  }
+
+  function render() {
+    if ((tagViews[spec.key] || "cards") === "list") renderList()
+    else renderCards()
+    summary()
+  }
+
+  render()
+  return {
+    read: () => selected.slice(),
+    write: (v) => {
+      selected = uniq(asArray(v).map((x) => x.trim()).filter(Boolean))
+      render()
+    },
+  }
+}
+
 /* ─────────────────────────── 控件构建 ─────────────────────────── */
 
 const BUILD = {
@@ -305,6 +506,8 @@ const BUILD = {
   },
 
   list(host, spec) {
+    // agentList 字段（agents / agents_off）走卡片式多选，与 providers 同一套
+    if (spec.agentList) return tagField(host, spec)
     host.appendChild(labelNode(spec))
     const input = document.createElement("input")
     input.type = "text"
@@ -363,48 +566,8 @@ const BUILD = {
   },
 
   providers(host, spec) {
-    host.appendChild(labelNode(spec))
-    const sel = document.createElement("select")
-    sel.multiple = true
-    sel.size = 8
-    host.appendChild(sel)
-    const note = document.createElement("div")
-    note.className = "empty"
-    host.appendChild(note)
-
-    function fill(values) {
-      // 保留不在已知清单里的 id（手写进 options 的），不要静默丢掉
-      const ids = PROVIDER_IDS.slice()
-      for (const v of values) if (ids.indexOf(v) === -1) ids.push(v)
-      sel.textContent = ""
-      for (const id of ids) {
-        const o = document.createElement("option")
-        o.value = id
-        o.textContent = id
-        sel.appendChild(o)
-      }
-    }
-    function summary() {
-      const n = sel.selectedOptions.length
-      note.textContent = n === 0 ? "未选择 → 全部供应商，走 onRequest 注入" : "已选 " + n + " 个 → 只对它们生效，走 onProvider 注入"
-    }
-    fill([])
-    sel.addEventListener("change", () => {
-      summary()
-      onChange()
-    })
-    summary()
-    return {
-      read: () => Array.from(sel.selectedOptions).map((o) => o.value),
-      write: (v) => {
-        const vals = asArray(v)
-        fill(vals)
-        const set = {}
-        for (const x of vals) set[x] = true
-        for (const o of sel.options) o.selected = !!set[o.value]
-        summary()
-      },
-    }
+    // 卡片式多选：默认卡片视图（已知 id 可点、多选、选中态高亮），可切回列表视图
+    return tagField(host, spec)
   },
 
   payloads(host, spec) {
