@@ -37,6 +37,30 @@
 //   {"override": false}           请求里已有系统提示词时不注入
 //   {"position": "append"}        追加到已有系统提示词之后（默认 prepend）
 //   {"cache": true}               给 anthropic 的注入块挂 cache_control 断点（默认关）
+//   {"targets": {                 按目标覆盖（供应商 / agent 级）
+//     "provider:anthropic": { "position": "append", "cache": true },
+//     "agent:claude": { "selected": ["workspace/team-conventions"], "separator": "\n\n" }
+//   }}
+//
+// ── options.targets：按目标覆盖 ────────────────────────────────────────────
+// 键为 "provider:<id>" 或 "agent:<id>"，值是覆盖项，可覆盖字段固定五个：
+//   selected / position / override / cache / separator
+// 合并顺序（从粗到细，逐层覆盖）：
+//   全局 options ← agent target ← provider target
+// provider 最具体，最后应用 —— agent 与 provider 同时命中时 provider 赢。
+//
+// 规则：
+//   · position 只有 "prepend"（默认）和 "append" 两个合法值，不存在第三个值；
+//     传别的值按未设置处理（落到下一层的值，各层都未设置则默认 prepend）。
+//   · agent 身份在 onRequest 就能判（ctx.agent + ctx.caller.agent，两个都看），
+//     agent 覆盖在 makePlan 里直接并进「基准」。
+//   · provider 身份只有 onProvider（路由之后）才知道，provider 覆盖必须等路由。
+//     所以 targets 里存在任何 provider:* 键时，注入强制走 provider 模式
+//     （见 makePlan 的 mode 判断），即使全局 providers 为空。
+//     副作用：一旦设了 provider target，全部注入都发生在 onProvider 阶段
+//     （providers 为空也不再回到 onRequest）。
+//   · targets 只覆盖上面五个字段，不过滤：enabled / agents / models / providers
+//     等闸门始终按全局 options 判定。
 //
 // 过滤器顺序固定：enabled → agent → model → provider。
 
@@ -127,12 +151,128 @@ function resolveTexts(selected, custom) {
   return texts
 }
 
+/* ────────────────────────────── 按目标覆盖（options.targets） ────────────────────────────── */
+
+// targets 可覆盖的字段，固定这五个；其它字段一律不认
+const TARGET_FIELDS = ["selected", "position", "override", "cache", "separator"]
+const TARGET_KINDS = ["provider", "agent"]
+
+/**
+ * 归一化 options.targets → { agent: {id: 覆盖项}, provider: {id: 覆盖项} }。
+ * 键必须是 "provider:<id>" / "agent:<id>"，id 去空白、转小写（与 providerMatches
+ * 的归一方式一致）。覆盖项里只保留五个合法字段里类型正确的值：
+ *   selected 非空字符串数组；position 只认 "prepend"/"append"；override/cache 只认
+ *   布尔；separator 只认字符串。其余（含非法 position 值）按未设置丢弃。
+ */
+function normalizeTargets(raw) {
+  const out = { agent: {}, provider: {} }
+  if (!raw || typeof raw !== "object") return out
+  const keys = Object.keys(raw)
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]
+    const sep = key.indexOf(":")
+    if (sep === -1) continue
+    const kind = key.slice(0, sep)
+    if (TARGET_KINDS.indexOf(kind) === -1) continue
+    const id = key.slice(sep + 1).trim().toLowerCase()
+    if (!id) continue
+    const val = raw[key]
+    if (!val || typeof val !== "object") continue
+    const ov = {}
+    for (let j = 0; j < TARGET_FIELDS.length; j++) {
+      const field = TARGET_FIELDS[j]
+      if (!hasOwn(val, field)) continue
+      const v = val[field]
+      if (field === "selected") {
+        const list = strList(v)
+        if (list.length) ov.selected = list
+      } else if (field === "position") {
+        // position 只有 prepend / append 两个值，不存在第三个；传别的按未设置处理
+        if (v === "prepend" || v === "append") ov.position = v
+      } else if (field === "override" || field === "cache") {
+        if (typeof v === "boolean") ov[field] = v
+      } else if (field === "separator") {
+        if (typeof v === "string") ov.separator = v
+      }
+    }
+    if (Object.keys(ov).length) out[kind][id] = ov
+  }
+  return out
+}
+
+/** 这次请求的 agent 身份：ctx.agent 与 ctx.caller.agent 都算（与 agent 过滤同源） */
+function agentIds(ctx) {
+  const ids = []
+  if (ctx && typeof ctx.agent === "string" && ctx.agent) ids.push(ctx.agent)
+  const callerAgent = ctx && ctx.caller && typeof ctx.caller.agent === "string" ? ctx.caller.agent : ""
+  if (callerAgent && ids.indexOf(callerAgent) === -1) ids.push(callerAgent)
+  return ids
+}
+
+/**
+ * 把全局 options 解析成「基准字段」。position 的归一规则：只有 "append" 表示放
+ * 后面，其余一切（undefined / 非法值）都按未设置处理 → 默认 prepend。
+ */
+function baseFields(o) {
+  return {
+    selected: strList(o.selected),
+    custom: o.custom,
+    separator: typeof o.separator === "string" ? o.separator : DEFAULT_SEPARATOR,
+    override: o.override !== false,
+    prepend: o.position !== "append",
+    cache: o.cache === true,
+  }
+}
+
+/**
+ * 把一层目标覆盖并进基准：只覆盖覆盖项里实际出现的字段（合并顺序
+ * 全局 ← agent ← provider，越靠后的层越具体、越后应用）。
+ */
+function mergeFields(f, ov) {
+  const out = {
+    selected: f.selected,
+    custom: f.custom,
+    separator: f.separator,
+    override: f.override,
+    prepend: f.prepend,
+    cache: f.cache,
+  }
+  if (ov.selected) out.selected = ov.selected.slice()
+  if (hasOwn(ov, "separator")) out.separator = ov.separator
+  if (hasOwn(ov, "override")) out.override = ov.override
+  if (hasOwn(ov, "cache")) out.cache = ov.cache
+  if (ov.position === "append") out.prepend = false
+  else if (ov.position === "prepend") out.prepend = true
+  return out
+}
+
+/** 按字段拼整块；selected 解析不出正文时返回 null */
+function blockOf(f) {
+  const texts = resolveTexts(f.selected, f.custom)
+  if (!texts.length) return null
+  return MARKER + "\n" + texts.join(f.separator)
+}
+
+/** 某个 provider target 自己带了非空 selected（全局可能没选载荷，等路由后才能判） */
+function providerTargetHasPayloads(providerTargets) {
+  const ids = Object.keys(providerTargets)
+  for (let i = 0; i < ids.length; i++) {
+    const ov = providerTargets[ids[i]]
+    if (ov.selected && ov.selected.length) return true
+  }
+  return false
+}
+
 /* ────────────────────────────── 计划 ────────────────────────────── */
 
 /**
  * 算这次请求要不要注入、注入什么、在哪注入。
  * 返回 { skip: true, reason } 或
- *      { skip: false, mode: "request"|"provider", providers, block, override, prepend, cache, protocol }
+ *      { skip: false, mode: "request"|"provider", providers, fields, providerTargets,
+ *        block, override, prepend, cache, protocol }
+ *
+ * fields / providerTargets 是给 onProvider 用的：fields 是已并入 agent 覆盖的
+ * 「基准」（provider 覆盖只有路由后才知道，留到 onProvider 再并）。
  */
 function makePlan(body, ctx) {
   const o = optionsOf(ctx)
@@ -150,10 +290,7 @@ function makePlan(body, ctx) {
   const allow = strList(o.agents)
   const deny = strList(o.agents_off)
   if (allow.length || deny.length) {
-    const ids = []
-    if (ctx && typeof ctx.agent === "string" && ctx.agent) ids.push(ctx.agent)
-    const callerAgent = ctx && ctx.caller && typeof ctx.caller.agent === "string" ? ctx.caller.agent : ""
-    if (callerAgent && ids.indexOf(callerAgent) === -1) ids.push(callerAgent)
+    const ids = agentIds(ctx)
     const hit = (list) => {
       for (let i = 0; i < ids.length; i++) if (list.indexOf(ids[i]) !== -1) return true
       return false
@@ -178,33 +315,52 @@ function makePlan(body, ctx) {
     if (!hit) return { skip: true, reason: "model" }
   }
 
-  // 4) 载荷：selected 有序拼接，marker 作为首行
-  const selected = strList(o.selected)
-  if (!selected.length) return { skip: true, reason: "no-payload" }
-  const texts = resolveTexts(selected, o.custom)
-  if (!texts.length) return { skip: true, reason: "no-payload" }
-  const separator = typeof o.separator === "string" ? o.separator : DEFAULT_SEPARATOR
-  const block = MARKER + "\n" + texts.join(separator)
+  // 4) 载荷：selected 有序拼接，marker 作为首行。
+  //    targets 里 agent 覆盖先并进基准（agent 身份这里就能判）；
+  //    provider 覆盖留给 onProvider（见 6）。
+  const targets = normalizeTargets(o.targets)
+  let fields = baseFields(o)
+  const ids = agentIds(ctx)
+  for (let i = 0; i < ids.length; i++) {
+    const key = ids[i].trim().toLowerCase()
+    if (hasOwn(targets.agent, key)) {
+      fields = mergeFields(fields, targets.agent[key])
+      break // 第一个命中的 agent 身份为准（ctx.agent 优先于 ctx.caller.agent）
+    }
+  }
+  const block = blockOf(fields)
+  if (!block && !providerTargetHasPayloads(targets.provider)) {
+    return { skip: true, reason: "no-payload" }
+  }
 
-  // 5) provider 定向：空 → onRequest 注入；非空 → onProvider 注入
+  // 5) provider 定向：空 → onRequest 注入；非空 → onProvider 注入。
+  //    例外：targets 里存在任何 provider:* 键时强制 onProvider —— provider 覆盖
+  //    必须等路由后拿到 ctx.provider.id 才能判，这条优先于「空 = 全部供应商走
+  //    onRequest」的默认路径。副作用：设了 provider target 后，即使 providers
+  //    为空，全部注入也都发生在 onProvider。
   const providers = []
   const raw = strList(o.providers)
   for (let i = 0; i < raw.length; i++) {
     const id = raw[i].trim().toLowerCase()
     if (id && providers.indexOf(id) === -1) providers.push(id)
   }
+  const hasProviderTargets = Object.keys(targets.provider).length > 0
 
   return {
     skip: false,
-    mode: providers.length ? "provider" : "request",
+    mode: providers.length || hasProviderTargets ? "provider" : "request",
     providers: providers,
+    // 基准（含 agent 覆盖）与 provider 覆盖表：onProvider 命中 provider target
+    // 时用它们重算 block / override / prepend / cache
+    fields: fields,
+    providerTargets: targets.provider,
     block: block,
-    override: o.override !== false,
-    prepend: o.position !== "append",
+    override: fields.override,
+    prepend: fields.prepend,
     // cache 默认关闭，只有显式 true 才开：开的时候 anthropic 的 system 会从字符串
     // 变成块数组（不这样挂不上 cache_control），第三方 anthropic 兼容端点不一定
     // 都吃块数组。默认字符串形态，兼容性最好；要断点再显式 {"cache": true}。
-    cache: o.cache === true,
+    cache: fields.cache,
     protocol: protocol,
   }
 }
@@ -231,11 +387,32 @@ function readState(ctx) {
   return null
 }
 
+/**
+ * provider 命中判定：providers 非空 = 白名单（精确匹配）；为空 = 全部命中。
+ * 空列表的「全部命中」只发生在 targets 里有 provider:* 键、把注入强制切到
+ * provider 模式的时候（见 makePlan 第 5 步）——那种情况下语义仍是「全部供应商」。
+ */
 function providerMatches(providers, ctx) {
   const prov = ctx && ctx.provider
   const id = prov && typeof prov.id === "string" ? prov.id.trim().toLowerCase() : ""
   if (!id) return false
-  return providers.indexOf(id) !== -1
+  return providers.length === 0 || providers.indexOf(id) !== -1
+}
+
+/**
+ * provider target 命中时把覆盖并进计划：全局 ← agent ← provider 的最后一层，
+ * provider 最具体、最后应用（agent+provider 同时命中时 provider 赢）。
+ * selected / separator 被覆盖时整块要重拼；拼不出来（覆盖成了解析不到正文的
+ * selected）就不注入。
+ */
+function effectivePlan(plan, ctx) {
+  const prov = ctx && ctx.provider
+  const id = prov && typeof prov.id === "string" ? prov.id.trim().toLowerCase() : ""
+  if (!id || !hasOwn(plan.providerTargets, id)) return plan
+  const fields = mergeFields(plan.fields, plan.providerTargets[id])
+  const block = blockOf(fields)
+  if (!block) return { ...plan, block: null }
+  return { ...plan, block: block, override: fields.override, prepend: fields.prepend, cache: fields.cache }
 }
 
 /* ────────────────────────────── 幂等标记 ────────────────────────────── */
@@ -289,6 +466,7 @@ function alreadyMarked(body, protocol) {
 
 function inject(body, plan) {
   if (!body || typeof body !== "object") return
+  if (!plan.block) return // 基准没拼出块且没有 provider target 能补上 → 无事可做
   if (alreadyMarked(body, plan.protocol)) return // 幂等：注入过就不再注入
   switch (plan.protocol) {
     case "anthropic":
@@ -455,7 +633,8 @@ export function onProvider(body, ctx) {
     if (plan.skip) return
     if (plan.mode !== "provider") return // onRequest 已经注入（或该在那边注入）→ 这里不动
     if (!providerMatches(plan.providers, ctx)) return
-    return inject(body, plan)
+    // provider target 命中 → 覆盖并进基准后重算整块（全局 ← agent ← provider）
+    return inject(body, effectivePlan(plan, ctx))
   } catch {
     return
   }

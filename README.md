@@ -67,7 +67,10 @@ magpie plugin options hangong '{"selected":["example-team-conventions"],"provide
 # 3) 只在 gpt-4 系模型上前缀匹配，并追加到已有系统提示词之后
 magpie plugin options hangong '{"selected":["example-code-style"],"models":["gpt-4"],"position":"append"}'
 
-# 4) 总闸
+# 4) 按目标覆盖：anthropic 追加 + 挂缓存断点，claude 换一份载荷
+magpie plugin options hangong '{"selected":["workspace/team-conventions"],"targets":{"provider:anthropic":{"position":"append","cache":true},"agent:claude":{"selected":["workspace/code-style"]}}}'
+
+# 5) 总闸
 magpie plugin options hangong '{"enabled":false}'
 ```
 
@@ -131,9 +134,9 @@ magpie 给了两个 hook，能力边界不一样，这决定了整个注入策�
 | 位置 | 作用 |
 |---|---|
 | `makePlan()` | 过滤器顺序 + 载荷解析 + 决定 `mode` |
-| `makePlan()` 末尾的 `mode: providers.length ? "provider" : "request"` | **注入点选择的唯一判据** |
+| `makePlan()` 末尾的 `mode: providers.length \|\| hasProviderTargets ? "provider" : "request"` | **注入点选择的唯一判据**（`hasProviderTargets` = `targets` 里存在 `provider:*` 键） |
 | `onRequest()` | 写 state；只有 `mode === "request"` 才注入 |
-| `onProvider()` | 读 state（或回退重算）；只有 `mode === "provider"` 且 provider 命中才注入 |
+| `onProvider()` | 读 state（或回退重算）；只有 `mode === "provider"` 且 provider 命中才注入；命中 provider target 时经 `effectivePlan()` 并入覆盖 |
 | `inject()` 首行 `alreadyMarked()` | 幂等标记锁 |
 
 ---
@@ -156,6 +159,7 @@ magpie 给了两个 hook，能力边界不一样，这决定了整个注入策�
 | `position` | `"prepend"` \| `"append"` | `"prepend"` | 注入内容放在已有系统提示词的前面还是后面。`prepend` 的共享前缀更稳定，利于缓存。 |
 | `cache` | bool | `false` | anthropic 协议下是否给注入块挂 `cache_control: {type:"ephemeral"}` 断点。**默认关**：`system` 保持字符串形态，兼容性最好；显式 `{"cache": true}` 才开启（开 = 块数组 + 断点）。 |
 | `custom` | `[{id,name,text}]` | `[]` | 自定义载荷，由控制台页面写入。`selected` 里用 `custom:<id>` 选中。 |
+| `targets` | `{目标: 覆盖项}` | `{}` | 按目标覆盖（供应商 / agent 级）。键为 `provider:<id>` 或 `agent:<id>`，值是覆盖项，见[下一节](#按目标覆盖target)。 |
 
 **过滤器顺序固定**：`enabled` → agent（`agents` / `agents_off`）→ model → provider。
 先便宜的后贵的，也让"关掉总闸"永远是最优先的短路。
@@ -178,6 +182,50 @@ magpie 给了两个 hook，能力边界不一样，这决定了整个注入策�
 已知细节：anthropic 整个请求最多 4 个断点，且 `system` + `tools` + `messages` 共用这 4 个
 名额。所以中间件会先数一遍已有的断点，**已经 4 个就不再争加**（不会把别人的断点挤掉，
 也不会发一个会被 API 拒绝的请求）。
+
+### 按目标覆盖（targets）
+
+同一台网关后面不同的供应商 / agent 常常需要不同的注入参数。`options.targets` 允许
+按目标覆盖全局设置：
+
+```json
+{
+  "selected": ["workspace/team-conventions"],
+  "targets": {
+    "provider:anthropic": { "position": "append", "cache": true },
+    "agent:claude": { "selected": ["workspace/code-style"], "separator": "\n\n" }
+  }
+}
+```
+
+键为 `provider:<id>` 或 `agent:<id>`；值是覆盖项，**可覆盖字段固定五个**：
+`selected` / `position` / `override` / `cache` / `separator`。其余字段（`enabled` /
+`agents` / `models` / `providers` 等闸门）不能按目标覆盖，始终按全局 options 判定。
+
+**合并顺序（从粗到细，逐层覆盖）**：
+
+```
+全局 options ← agent target ← provider target
+```
+
+provider 最具体、最后应用 —— **agent 与 provider 同时命中时 provider 赢**。
+
+**`position` 只有 `"prepend"`（默认）和 `"append"` 两个值，不存在第三个**。传别的值
+按未设置处理：这一层的覆盖被丢弃，落到下一层的值；各层都未设置则默认 `prepend`。
+
+agent 身份在 `onRequest` 阶段就能判（`ctx.agent` + `ctx.caller.agent`，两个都看，
+与 agent 过滤同源），agent 覆盖在计划阶段直接并入。provider 身份只有路由之后
+（`onProvider`）才知道，所以：
+
+> **`targets` 里存在任何 `provider:*` 键时，注入强制走 provider 模式 —— 即使全局
+> `providers` 为空。** 这是明确的产品决定：provider 覆盖必须等路由后拿到
+> `ctx.provider.id` 才能判定，"空 = 全部供应商走 onRequest" 的默认路径在这里不适用。
+> 副作用：设了 provider target 后，**全部注入都发生在 `onProvider` 阶段**（包括
+> 没有被 target 命中的供应商，它们按全局设置注入）。不想要这个行为就别用
+> provider target，只用 agent target。
+
+provider target 的 `selected` 甚至可以救活一个全局 `selected` 为空的配置：全局没选
+载荷时，未命中 target 的供应商不注入，命中的那个按 target 的 `selected` 注入。
 
 ---
 
@@ -378,12 +426,14 @@ magpie exposes two hooks with different capabilities:
   `ctx.provider = {id, name, account, model}`. It cannot change routing, only the body.
   Every attempt starts from the body `onRequest` left behind.
 
-So the injection point follows `options.providers`:
+So the injection point follows `options.providers` — except that **any `provider:*` key in
+`options.targets` forces the `onProvider` path** (a provider-targeted override can only be
+resolved after routing, even when `providers` is empty):
 
 | `providers` | Injected in | Why |
 |---|---|---|
-| `[]` (all providers) | **`onRequest`** | No provider identity needed; one hook, every request, best compatibility |
-| non-empty | **`onProvider`** | Only known after routing; matched against `ctx.provider.id` |
+| `[]` (all providers), no `provider:*` targets | **`onRequest`** | No provider identity needed; one hook, every request, best compatibility |
+| non-empty, or any `provider:*` target | **`onProvider`** | Only known after routing; matched against `ctx.provider.id` |
 
 `onRequest` never injects on the provider-targeted path — it only applies the
 `enabled` → agent → model filters, resolves the payload block, and stores the plan in
@@ -416,6 +466,7 @@ behaviour cannot silently cause double injection. If `ctx.state` were not shared
 | `position` | `"prepend"`\/`"append"` | `"prepend"` | Before or after an existing system prompt |
 | `cache` | bool | `false` | anthropic `cache_control` breakpoint (max 4, never fights for one). **Off by default**: `system` stays a string for best compatibility; explicit `{"cache": true}` enables it (block array + breakpoint) |
 | `custom` | `[{id,name,text}]` | `[]` | Custom payloads written by the control page |
+| `targets` | `{target: overrides}` | `{}` | Per-target overrides, keyed `provider:<id>` or `agent:<id>`; overridable fields: `selected` / `position` / `override` / `cache` / `separator`. Merge order: global ← agent ← provider (provider wins). `position` only accepts `"prepend"` / `"append"` — anything else is treated as unset. Any `provider:*` key forces injection to happen in `onProvider` (see above) |
 
 Filter order is fixed: `enabled` → agent → model → provider.
 

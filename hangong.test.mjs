@@ -600,7 +600,186 @@ t("自定义 separator 下 marker 始终在首行", () => {
   assert.ok(sysText(r.body).indexOf(MARKER) === 0)
 })
 
-/* ────────────────────────── 9. 构建产物一致性 ────────────────────────── */
+/* ────────────────────────── 9. 按目标覆盖（options.targets） ────────────────────────── */
+
+console.log("\n[按目标覆盖：全局 ← agent ← provider，provider 最具体最后应用]")
+
+t("provider target 命中：position/override 覆盖生效", () => {
+  const opts = {
+    selected: SEL,
+    targets: { "provider:anthropic": { position: "append" } },
+  }
+  const { afterRequest, attempts } = flow({ system: "ORIG", model: "x" }, opts, "anthropic")
+  assert.equal(afterRequest.system, "ORIG", "provider target 存在 → onRequest 不注入")
+  const sys = sysText(attempts[0])
+  assert.ok(sys.indexOf("ORIG") === 0 && sys.indexOf(MARKER) > 0, "provider:anthropic 的 append 应生效")
+})
+
+t("无 target 命中的 provider 走全局（prepend 保持默认）", () => {
+  const opts = {
+    selected: SEL,
+    targets: { "provider:openai": { position: "append" } },
+  }
+  const { attempts } = flow({ system: "ORIG", model: "x" }, opts, "anthropic")
+  const sys = sysText(attempts[0])
+  assert.ok(sys.indexOf(MARKER) === 0 && sys.indexOf("ORIG") > 0, "anthropic 未被 target 覆盖 → 全局 prepend")
+})
+
+t("agent+provider 同时命中时 provider 赢", () => {
+  const opts = {
+    selected: SEL,
+    targets: {
+      "agent:claude": { position: "append" },
+      "provider:anthropic": { position: "prepend" },
+    },
+  }
+  const { attempts } = flow({ system: "ORIG", model: "x" }, opts, "anthropic")
+  assert.ok(sysText(attempts[0]).indexOf(MARKER) === 0, "provider 层最后应用，应覆盖 agent 的 append")
+})
+
+t("agent target 单独存在 → 仍在 onRequest 注入（不强制 provider 模式）", () => {
+  const opts = { selected: SEL, targets: { "agent:claude": { position: "append" } } }
+  const { afterRequest } = flow({ system: "ORIG", model: "x" }, opts, "anthropic")
+  const sys = sysText(afterRequest)
+  assert.ok(sys.indexOf("ORIG") === 0 && sys.indexOf(MARKER) > 0, "agent target 应在 onRequest 生效")
+})
+
+t("agent target 覆盖 selected / separator", () => {
+  const opts = {
+    selected: ["example-team-conventions"],
+    targets: { "agent:claude": { selected: ["example-code-style"], separator: "\n@@\n" } },
+  }
+  const sys = sysText(request({ model: "x" }, opts).body)
+  assert.ok(sys.indexOf("代码风格约定") !== -1, "agent target 的 selected 应覆盖全局")
+  assert.equal(sys.indexOf("团队协作约定"), -1, "全局 selected 应被替换")
+})
+
+t("agent target 经 ctx.caller.agent 判定（链式转发）", () => {
+  const chained = { agent: "magpie", caller: { agent: "codex", name: "cli", via: ["magpie"] } }
+  const opts = { selected: ["example-team-conventions"], targets: { "agent:codex": { position: "append" } } }
+  const sys = sysText(request({ system: "ORIG", model: "x" }, opts, chained).body)
+  assert.ok(sys.indexOf("ORIG") === 0 && sys.indexOf(MARKER) > 0, "caller.agent 命中的 target 应生效")
+})
+
+t("设了 provider target 后 providers 为空也走 onProvider，且所有 provider 都注入", () => {
+  const opts = {
+    selected: SEL,
+    targets: { "provider:anthropic": { position: "append" } },
+  }
+  const { afterRequest, attempts } = flow({ system: "ORIG", model: "x" }, opts, ["anthropic", "deepseek"])
+  assert.equal(afterRequest.system, "ORIG", "强制 provider 模式 → onRequest 不注入")
+  assert.ok(sysText(attempts[0]).indexOf("ORIG") === 0, "anthropic 吃 target 覆盖（append）")
+  assert.ok(sysText(attempts[1]).indexOf(MARKER) === 0, "deepseek 未命中 target → 走全局（prepend）")
+  assert.equal(countMarker(JSON.stringify(attempts[1])), 1)
+})
+
+t("providers 白名单与 provider target 并存：不在白名单的不注入", () => {
+  const opts = {
+    providers: ["anthropic"],
+    selected: SEL,
+    targets: { "provider:deepseek": { position: "append" } },
+  }
+  const { attempts } = flow({ system: "ORIG", model: "x" }, opts, "deepseek")
+  assert.equal(attempts[0].system, "ORIG", "白名单仍然优先于 target：deepseek 不在 providers 里")
+})
+
+t("非法 position 值按未设置处理（该 target 其它字段仍生效）", () => {
+  const opts = {
+    selected: SEL,
+    targets: { "provider:anthropic": { position: "replace", cache: true } },
+  }
+  const { attempts } = flow({ model: "x" }, opts, "anthropic")
+  assert.ok(Array.isArray(attempts[0].system), "cache 覆盖应生效（块数组）")
+  assert.ok(attempts[0].system[0].text.indexOf(MARKER) === 0, "非法 position → 未设置 → 默认 prepend 语义")
+})
+
+t("非法 position 覆盖不遮蔽下层合法值（agent 层的 append 保留）", () => {
+  const opts = {
+    selected: SEL,
+    targets: {
+      "agent:claude": { position: "append" },
+      "provider:anthropic": { position: "middle" },
+    },
+  }
+  const { attempts } = flow({ system: "ORIG", model: "x" }, opts, "anthropic")
+  assert.ok(sysText(attempts[0]).indexOf("ORIG") === 0, "provider 的非法值被丢弃 → agent 层的 append 生效")
+})
+
+t("provider target 覆盖 selected / separator：整块重拼", () => {
+  const opts = {
+    selected: ["example-team-conventions"],
+    targets: { "provider:openai": { selected: ["example-code-style"], separator: "\n@@\n" } },
+  }
+  const { attempts } = flow({ messages: [{ role: "user", content: "hi" }] }, opts, "openai", { protocol: "chat" })
+  const sys = attempts[0].messages[0].content
+  assert.ok(sys.indexOf("代码风格约定") !== -1 && sys.indexOf("团队协作约定") === -1, "selected 应被替换")
+})
+
+t("全局 selected 为空、provider target 自带 selected → 只有该 provider 注入", () => {
+  const opts = { targets: { "provider:anthropic": { selected: SEL } } }
+  const { afterRequest, attempts } = flow({ model: "x" }, opts, ["anthropic", "deepseek"])
+  assert.equal(afterRequest.system, undefined, "onRequest 不注入（等 provider 判定）")
+  assert.ok(sysText(attempts[0]).indexOf(MARKER) === 0, "命中的 provider 注入 target 的 selected")
+  assert.equal(attempts[1].system, undefined, "未命中的 provider 拼不出载荷 → 不注入")
+})
+
+t("provider target 覆盖 override：false 时已有系统提示词整条不动", () => {
+  const opts = {
+    selected: SEL,
+    targets: { "provider:anthropic": { override: false } },
+  }
+  const { attempts } = flow({ system: "ORIG", model: "x" }, opts, "anthropic")
+  assert.equal(attempts[0].system, "ORIG")
+})
+
+t("provider target 覆盖 cache：块数组 + 断点", () => {
+  const opts = {
+    selected: SEL,
+    cache: false,
+    targets: { "provider:anthropic": { cache: true } },
+  }
+  const { attempts } = flow({ model: "x" }, opts, "anthropic")
+  assert.ok(Array.isArray(attempts[0].system))
+  assert.deepEqual(attempts[0].system[0].cache_control, { type: "ephemeral" })
+})
+
+t("畸形 targets 不抛异常、不注入", () => {
+  const bad = [
+    { selected: SEL, targets: "nope" },
+    { selected: SEL, targets: [] },
+    { selected: SEL, targets: { "provider:anthropic": "nope" } },
+    { selected: SEL, targets: { "": {}, "provider:": {}, "weird:anthropic": { position: "append" } } },
+    { selected: SEL, targets: { "provider:anthropic": { selected: 42, position: 7, cache: "yes" } } },
+    { selected: SEL, targets: { "provider:__proto__": { position: "append" } } },
+  ]
+  for (const o of bad) assert.doesNotThrow(() => flow({ model: "x" }, o, "anthropic"))
+  assert.equal(
+    flow({ model: "x" }, { selected: SEL, targets: { "weird:anthropic": { position: "append" } } }, "anthropic")
+      .attempts[0].system !== undefined,
+    true,
+  )
+})
+
+t("provider target 命中注入后幂等：重跑不双注入", () => {
+  const opts = { selected: SEL, targets: { "provider:anthropic": { position: "append" } } }
+  const once = flow({ system: "ORIG", model: "x" }, opts, "anthropic").attempts[0]
+  const again = provider(once, opts, "anthropic")
+  assert.equal(countMarker(JSON.stringify(again.body)), 1)
+})
+
+t("state 未共享时 provider target 回退重算仍生效", () => {
+  const opts = { selected: SEL, targets: { "provider:openai": { position: "append" } } }
+  const r = provider({ system: "ORIG", model: "x" }, opts, "openai", { state: {} })
+  assert.ok(sysText(r.body).indexOf("ORIG") === 0, "全新 state 下 makePlan 重算，target 应生效")
+})
+
+t("provider id 大小写归一后命中 target", () => {
+  const opts = { selected: SEL, targets: { "provider:Anthropic": { position: "append" } } }
+  const { attempts } = flow({ system: "ORIG", model: "x" }, opts, "anthropic")
+  assert.ok(sysText(attempts[0]).indexOf("ORIG") === 0)
+})
+
+/* ────────────────────────── 10. 构建产物一致性 ────────────────────────── */
 
 console.log("\n[构建产物一致性]")
 
