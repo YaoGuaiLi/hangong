@@ -1,8 +1,10 @@
 ---
-id: example-team-conventions
-name: 团队协作约定（示例）
-source: 自写，2026-01，hangong 仓库示例
+id: workspace/team-conventions
+name: 团队协作约定
+category: workspace
+source: 自写，2026-01，hangong 仓库示例（v2.0 迁入本包）
 license: MIT
+tags: [协作, 交付, 沟通]
 ---
 
 # 团队协作约定

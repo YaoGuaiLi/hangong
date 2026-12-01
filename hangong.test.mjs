@@ -11,25 +11,49 @@
 
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { readFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import * as mw from "./hangong.middleware.js"
 import { PAYLOADS, PAYLOAD_META, MARKER, LIMITS } from "./hangong-payloads.js"
+import { syncPack } from "./scripts/sync-pack.mjs"
+import { loadAllFrom } from "./scripts/build-payloads.mjs"
 
 /* ────────────────────────── 微型测试框架 ────────────────────────── */
 
 let pass = 0
 const failures = []
+const pending = [] // 异步用例的收尾（同步用例当场结账，日志顺序不变）
 
 function t(name, fn) {
+  let maybe
   try {
-    fn()
-    pass++
-    console.log("  ok  " + name)
+    maybe = fn()
   } catch (e) {
-    failures.push(name)
-    const msg = String((e && e.message) || e).split("\n").slice(0, 8).join("\n      ")
-    console.log("FAIL  " + name + "\n      " + msg)
+    return fail(name, e)
   }
+  if (maybe && typeof maybe.then === "function") {
+    pending.push(
+      maybe.then(
+        () => {
+          pass++
+          console.log("  ok  " + name)
+        },
+        (e) => fail(name, e),
+      ),
+    )
+    return
+  }
+  pass++
+  console.log("  ok  " + name)
+}
+
+function fail(name, e) {
+  failures.push(name)
+  const msg = String((e && e.message) || e).split("\n").slice(0, 8).join("\n      ")
+  console.log("FAIL  " + name + "\n      " + msg)
 }
 
 const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)))
@@ -107,7 +131,7 @@ function flow(body, options, providerIds, extra) {
   return { afterRequest, attempts }
 }
 
-const SEL = ["example-team-conventions"]
+const SEL = ["workspace/team-conventions"]
 const TEXT = (id) => PAYLOADS.find((p) => p.id === id).text
 
 /* ────────────────────────── 1. 注入点策略 ────────────────────────── */
@@ -245,7 +269,7 @@ t("models 为空 = 全部模型", () => {
 console.log("\n[多载荷选择 / 自定义载荷]")
 
 t("多载荷按 selected 顺序拼接", () => {
-  const opts = { selected: ["example-team-conventions", "example-code-style"], separator: "\n===\n" }
+  const opts = { selected: ["workspace/team-conventions", "workspace/code-style"], separator: "\n===\n" }
   const sys = sysText(request({ model: "x" }, opts).body)
   const iTeam = sys.indexOf("团队协作约定")
   const iCode = sys.indexOf("代码风格约定")
@@ -255,20 +279,20 @@ t("多载荷按 selected 顺序拼接", () => {
 })
 
 t("selected 顺序反转则拼接顺序反转", () => {
-  const opts = { selected: ["example-code-style", "example-team-conventions"] }
+  const opts = { selected: ["workspace/code-style", "workspace/team-conventions"] }
   const sys = sysText(request({ model: "x" }, opts).body)
   assert.ok(sys.indexOf("代码风格约定") < sys.indexOf("团队协作约定"))
 })
 
 t("默认 separator 是空行", () => {
   const sys = sysText(
-    request({ model: "x" }, { selected: ["example-team-conventions", "example-code-style"] }).body,
+    request({ model: "x" }, { selected: ["workspace/team-conventions", "workspace/code-style"] }).body,
   )
-  assert.ok(sys.indexOf(TEXT("example-team-conventions").trimEnd() + "\n\n") !== -1, "两段之间应是空行")
+  assert.ok(sys.indexOf(TEXT("workspace/team-conventions").trimEnd() + "\n\n") !== -1, "两段之间应是空行")
 })
 
 t("一次请求只注入一次（拼接后的整块）", () => {
-  const opts = { selected: ["example-team-conventions", "example-code-style"] }
+  const opts = { selected: ["workspace/team-conventions", "workspace/code-style"] }
   assert.equal(countMarker(JSON.stringify(request({ model: "x" }, opts).body)), 1)
 })
 
@@ -280,7 +304,7 @@ t("custom 载荷能参与选择（custom:<id> 命名空间）", () => {
 t("custom 与内置载荷可混排", () => {
   const opts = {
     custom: [{ id: "mine", name: "M", text: "CUSTOM-BODY" }],
-    selected: ["custom:mine", "example-code-style"],
+    selected: ["custom:mine", "workspace/code-style"],
     separator: "\n",
   }
   const sys = sysText(request({ model: "x" }, opts).body)
@@ -327,7 +351,7 @@ t('["__proto__"] / ["toString"] / ["hasOwnProperty"] 都不注入', () => {
 })
 
 t("constructor 与真实载荷混排时只注入真实载荷", () => {
-  const sys = sysText(request({ model: "x" }, { selected: ["constructor", "example-code-style", "__proto__"] }).body)
+  const sys = sysText(request({ model: "x" }, { selected: ["constructor", "workspace/code-style", "__proto__"] }).body)
   assert.ok(sys.indexOf("代码风格约定") !== -1)
   assert.equal(sys.indexOf("function Object"), -1, "不能把 Object 构造器文本注入进去")
 })
@@ -646,8 +670,8 @@ t("agent target 单独存在 → 仍在 onRequest 注入（不强制 provider �
 
 t("agent target 覆盖 selected / separator", () => {
   const opts = {
-    selected: ["example-team-conventions"],
-    targets: { "agent:claude": { selected: ["example-code-style"], separator: "\n@@\n" } },
+    selected: ["workspace/team-conventions"],
+    targets: { "agent:claude": { selected: ["workspace/code-style"], separator: "\n@@\n" } },
   }
   const sys = sysText(request({ model: "x" }, opts).body)
   assert.ok(sys.indexOf("代码风格约定") !== -1, "agent target 的 selected 应覆盖全局")
@@ -656,7 +680,7 @@ t("agent target 覆盖 selected / separator", () => {
 
 t("agent target 经 ctx.caller.agent 判定（链式转发）", () => {
   const chained = { agent: "magpie", caller: { agent: "codex", name: "cli", via: ["magpie"] } }
-  const opts = { selected: ["example-team-conventions"], targets: { "agent:codex": { position: "append" } } }
+  const opts = { selected: ["workspace/team-conventions"], targets: { "agent:codex": { position: "append" } } }
   const sys = sysText(request({ system: "ORIG", model: "x" }, opts, chained).body)
   assert.ok(sys.indexOf("ORIG") === 0 && sys.indexOf(MARKER) > 0, "caller.agent 命中的 target 应生效")
 })
@@ -707,8 +731,8 @@ t("非法 position 覆盖不遮蔽下层合法值（agent 层的 append 保留�
 
 t("provider target 覆盖 selected / separator：整块重拼", () => {
   const opts = {
-    selected: ["example-team-conventions"],
-    targets: { "provider:openai": { selected: ["example-code-style"], separator: "\n@@\n" } },
+    selected: ["workspace/team-conventions"],
+    targets: { "provider:openai": { selected: ["workspace/code-style"], separator: "\n@@\n" } },
   }
   const { attempts } = flow({ messages: [{ role: "user", content: "hi" }] }, opts, "openai", { protocol: "chat" })
   const sys = attempts[0].messages[0].content
@@ -817,7 +841,181 @@ t("历史产物 hangong-prompt.js 已从仓库删除（v2.0.1）", () => {
   assert.throws(() => readFileSync(new URL("./hangong-prompt.js", import.meta.url), "utf8"))
 })
 
+/* ────────────────────────── 11. 提示词仓库同步（sync-pack） ────────────────────────── */
+
+console.log("\n[提示词仓库同步：本地 fixture 拉取 / 只增改不删除 / 递归构建 / 带斜杠 id]")
+
+const testRoot = dirname(fileURLToPath(import.meta.url))
+
+/** 造一个最小 fixture pack：categories/workspace + categories/writing 各一份载荷 */
+function makeFixturePack(tmp, extra) {
+  const packDir = join(tmp, "pack")
+  mkdirSync(join(packDir, "categories", "workspace"), { recursive: true })
+  mkdirSync(join(packDir, "categories", "writing"), { recursive: true })
+  writeFileSync(join(packDir, "pack.json"), JSON.stringify({ name: "fixture-pack", version: "9.9.9" }, null, 2))
+  writeFileSync(
+    join(packDir, "categories", "workspace", "team-conventions.md"),
+    "---\nid: workspace/team-conventions\nname: 团队协作约定\ncategory: workspace\nsource: 自写，fixture\nlicense: MIT\n---\n\nFIXTURE-TEAM-1\n",
+  )
+  writeFileSync(
+    join(packDir, "categories", "writing", "new-style.md"),
+    "---\nid: writing/new-style\nname: 新写作风格\ncategory: writing\nsource: 自写，fixture\nlicense: MIT\n---\n\nFIXTURE-WRITING-1\n",
+  )
+  if (extra) extra(packDir)
+  return packDir
+}
+
+t("sync 从本地 fixture 拉取：镜像进 payloads/（保留分类子目录）+ 写 pack.lock.json", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hangong-sync-"))
+  try {
+    const packDir = makeFixturePack(tmp)
+    const target = join(tmp, "payloads")
+    mkdirSync(target, { recursive: true })
+    // 本地自建载荷：sync 任何时候都不许碰它
+    writeFileSync(
+      join(target, "mine.md"),
+      "---\nid: mine\nname: 我的\nsource: 自写\nlicense: MIT\n---\n\nMINE-BODY\n",
+    )
+    const lockPath = join(tmp, "pack.lock.json")
+
+    const r = await syncPack({ source: packDir, payloadDir: target, lockPath, runBuild: false })
+    assert.equal(r.version, "9.9.9", "版本应从 pack.json 读到")
+    assert.equal(r.added, 2)
+    assert.ok(existsSync(join(target, "workspace", "team-conventions.md")), "分类子目录应保留")
+    assert.ok(existsSync(join(target, "writing", "new-style.md")))
+    assert.ok(existsSync(join(target, "mine.md")), "本地自建载荷不能被 sync 清掉")
+
+    const lock = JSON.parse(readFileSync(lockPath, "utf8"))
+    assert.equal(lock.source, packDir)
+    assert.equal(lock.version, "9.9.9")
+    assert.ok(/^[0-9a-f]{64}$/.test(lock.payloads["workspace/team-conventions"].sha256), "锁里应有每份载荷的 sha256")
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+t("不带 source 再 sync：默认拉取锁定来源的最新版（内容变了就更新）", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hangong-sync-"))
+  try {
+    const packDir = makeFixturePack(tmp)
+    const target = join(tmp, "payloads")
+    const lockPath = join(tmp, "pack.lock.json")
+    await syncPack({ source: packDir, payloadDir: target, lockPath, runBuild: false })
+
+    // pack 里改一份载荷，再不带 source sync → 应更新
+    writeFileSync(
+      join(packDir, "categories", "workspace", "team-conventions.md"),
+      "---\nid: workspace/team-conventions\nname: 团队协作约定\ncategory: workspace\nsource: 自写，fixture\nlicense: MIT\n---\n\nFIXTURE-TEAM-2\n",
+    )
+    const r2 = await syncPack({ payloadDir: target, lockPath, runBuild: false }) // ← 没有 source
+    assert.equal(r2.source, packDir, "应使用锁文件里的来源")
+    assert.equal(r2.updated, 1)
+    assert.ok(readFileSync(join(target, "workspace", "team-conventions.md"), "utf8").indexOf("FIXTURE-TEAM-2") !== -1)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+t("pack 里删除的载荷：默认不删（只增改不删除），--prune 才删；本地自建永不被删", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hangong-sync-"))
+  try {
+    const packDir = makeFixturePack(tmp)
+    const target = join(tmp, "payloads")
+    const lockPath = join(tmp, "pack.lock.json")
+    await syncPack({ source: packDir, payloadDir: target, lockPath, runBuild: false })
+    writeFileSync(join(target, "mine.md"), "---\nid: mine\nname: 我的\nsource: 自写\nlicense: MIT\n---\n\nMINE-BODY\n")
+
+    // pack 里去掉 writing/new-style
+    rmSync(join(packDir, "categories", "writing", "new-style.md"))
+
+    const r2 = await syncPack({ payloadDir: target, lockPath, runBuild: false })
+    assert.ok(existsSync(join(target, "writing", "new-style.md")), "默认不删：只增改不删除")
+    assert.deepEqual(r2.pruned, [])
+
+    const r3 = await syncPack({ payloadDir: target, lockPath, prune: true, runBuild: false })
+    assert.deepEqual(r3.pruned, ["writing/new-style"], "--prune 删 pack 里已不存在的")
+    assert.ok(!existsSync(join(target, "writing", "new-style.md")))
+    assert.ok(existsSync(join(target, "mine.md")), "本地自建载荷 --prune 也不删")
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+t("没有来源也没锁文件 → 明确报错（不静默猜测）", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hangong-sync-"))
+  try {
+    await assert.rejects(
+      () => syncPack({ payloadDir: join(tmp, "payloads"), lockPath: join(tmp, "nope.lock.json"), runBuild: false }),
+      /没有可用的来源/,
+    )
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+t("递归扫描：payloads 子目录的 id = 相对路径去 .md，frontmatter 校验生效", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hangong-build-"))
+  try {
+    const dir = join(tmp, "payloads")
+    mkdirSync(join(dir, "workspace"), { recursive: true })
+    mkdirSync(join(dir, "writing"), { recursive: true })
+    writeFileSync(
+      join(dir, "workspace", "team-conventions.md"),
+      "---\nid: workspace/team-conventions\nname: 团队\nsource: 自写\nlicense: MIT\n---\n\nA\n",
+    )
+    writeFileSync(join(dir, "writing", "concise-zh.md"), "---\nid: writing/concise-zh\nname: 写作\nsource: 自写\nlicense: MIT\n---\n\nB\n")
+    writeFileSync(join(dir, "plain.md"), "---\nid: plain\nname: 平\nsource: 自写\nlicense: MIT\n---\n\nC\n")
+    const list = loadAllFrom(dir, "payloads")
+    assert.deepEqual(
+      list.map((p) => p.id),
+      ["plain", "workspace/team-conventions", "writing/concise-zh"],
+    )
+
+    // id 与路径不一致 → 报错
+    writeFileSync(
+      join(dir, "workspace", "wrong-id.md"),
+      "---\nid: workspace/something-else\nname: x\nsource: 自写\nlicense: MIT\n---\n\nD\n",
+    )
+    assert.throws(() => loadAllFrom(dir, "payloads"), /id "workspace\/something-else" 与路径不一致/)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+t("仓库当前产物 = sync 后递归构建的结果（--check 直通）", () => {
+  const r = spawnSync(process.execPath, [join(testRoot, "scripts", "build-payloads.mjs"), "--check"], {
+    encoding: "utf8",
+  })
+  assert.equal(r.status, 0, "build --check 应通过：" + (r.stdout || r.stderr || ""))
+})
+
+t("带斜杠 id 的载荷能被中间件正确查表（hasOwnProperty 那套继续成立）", () => {
+  assert.ok(PAYLOADS.some((p) => p.id === "workspace/team-conventions"), "sync 进来的载荷应在表里")
+  assert.ok(PAYLOADS.some((p) => p.id === "writing/concise-zh"))
+  const sys = sysText(request({ model: "x" }, { selected: ["workspace/team-conventions"] }).body)
+  assert.ok(sys.indexOf(MARKER) === 0, "带斜杠 id 应能注入")
+})
+
+t("带斜杠的原型链试探 id 不注入", () => {
+  for (const id of ["workspace/constructor", "workspace/__proto__", "constructor/team-conventions", "workspace/toString"]) {
+    assert.equal(request({ model: "x" }, { selected: [id] }).body.system, undefined, id + " 不应解析出载荷")
+  }
+})
+
+t("targets 的 selected 覆盖也能用带斜杠 id", () => {
+  const opts = {
+    selected: ["workspace/code-style"],
+    targets: { "provider:anthropic": { selected: ["writing/concise-zh"] } },
+  }
+  const { attempts } = flow({ model: "x" }, opts, "anthropic")
+  const sys = sysText(attempts[0])
+  assert.ok(sys.indexOf("中文简洁技术写作") !== -1, "target 覆盖应能用带斜杠 id 换载荷")
+  assert.equal(sys.indexOf("代码风格约定"), -1)
+})
+
 /* ────────────────────────── 汇总 ────────────────────────── */
+
+await Promise.all(pending)
 
 const total = pass + failures.length
 console.log(

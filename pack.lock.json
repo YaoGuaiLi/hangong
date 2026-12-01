@@ -1,0 +1,19 @@
+{
+  "source": "../hangong-prompt-pack",
+  "version": "0.1.0",
+  "syncedAt": "2026-12-01T16:31:18.237Z",
+  "payloads": {
+    "workspace/code-style": {
+      "file": "workspace/code-style.md",
+      "sha256": "4fe2cc1bd9166246526c392e9f938de549fe6d6d283f455b530147eb2cca72d5"
+    },
+    "workspace/team-conventions": {
+      "file": "workspace/team-conventions.md",
+      "sha256": "d10c30d9cc00d38ac58b881710156d9f284e02ed30bbc19b154951eae3351c04"
+    },
+    "writing/concise-zh": {
+      "file": "writing/concise-zh.md",
+      "sha256": "2a2ca10bb95ba85030700027a30721126b94b3cf5db5166a567b307df3b53d6c"
+    }
+  }
+}

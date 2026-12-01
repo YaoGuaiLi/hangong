@@ -10,6 +10,7 @@ window.HG_LIMITS = {
 }
 
 window.HG_PAYLOADS = [
-  { id: "example-code-style", name: "代码风格约定（示例）", chars: 584, source: "自写，2026-01，hangong 仓库示例", license: "MIT" },
-  { id: "example-team-conventions", name: "团队协作约定（示例）", chars: 537, source: "自写，2026-01，hangong 仓库示例", license: "MIT" },
+  { id: "workspace/code-style", name: "代码风格约定", chars: 584, source: "自写，2026-01，hangong 仓库示例（v2.0 迁入本包）", license: "MIT" },
+  { id: "workspace/team-conventions", name: "团队协作约定", chars: 537, source: "自写，2026-01，hangong 仓库示例（v2.0 迁入本包）", license: "MIT" },
+  { id: "writing/concise-zh", name: "中文简洁技术写作", chars: 595, source: "自写，2026-01，hangong-prompt-pack", license: "MIT" },
 ]

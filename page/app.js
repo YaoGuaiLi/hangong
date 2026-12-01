@@ -13,7 +13,7 @@
 
 "use strict"
 
-const VERSION = "2.0.0"
+const VERSION = "2.1.0"
 const PAYLOADS = window.HG_PAYLOADS || []
 const LIMITS = window.HG_LIMITS || { customMaxCount: 20, customMaxChars: 200 * 1024 }
 const AGENTS = window.HG_AGENTS || []

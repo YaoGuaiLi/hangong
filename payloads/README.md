@@ -1,17 +1,43 @@
-# 载荷格式（payloads/）
+# 载荷目录（payloads/）
 
-本目录存放**可被中间件投递的系统提示词载荷**。每个载荷是一个 Markdown 文件，正文就是
-最终要注入到请求里的那段文本，文件头用 frontmatter 标注元数据。
+本目录存放**可被中间件投递的系统提示词载荷**。每个载荷是一个 Markdown 文件，正文
+就是最终要注入到请求里的那段文本，文件头用 frontmatter 标注元数据。
 
-本仓库**只提供两个中立示例**（团队协作约定、代码风格）。这里不是载荷仓库，见
-根目录 README 的「载荷来源声明」一节。
+## 本目录默认由 sync-pack 从提示词仓库同步
+
+`payloads/` 里的载荷**默认来自提示词仓库**
+[hangong-prompt-pack](../hangong-prompt-pack)（或你锁定的任何 fork），由
+`scripts/sync-pack.mjs` 镜像进来：
+
+```bash
+# 首次：记录来源并拉取（git url 或本地路径）
+node scripts/sync-pack.mjs ../hangong-prompt-pack
+
+# 之后：不带参数，默认拉取锁定来源的最新版
+node scripts/sync-pack.mjs
+
+# pack 里已不存在的载荷要清掉时才加 --prune
+node scripts/sync-pack.mjs --prune
+```
+
+sync 的规则：
+
+- **只增改不删除。** 你在本目录自建的载荷（不在 `pack.lock.json` 里）任何情况下
+  都不会被 sync 清掉，`--prune` 也不会——`--prune` 只删「上次同步进来、这次 pack
+  里已经没有」的文件。
+- 镜像保留分类子目录：pack 的 `categories/workspace/team-conventions.md`
+  → 这里的 `payloads/workspace/team-conventions.md`。
+- 同步来源、pack 版本、每份载荷的 sha256 记录在根目录 `pack.lock.json`。
+- sync 完自动跑 `scripts/build-payloads.mjs` 重新生成载荷表。
+
+当然也可以完全不用 sync，把本目录当普通的手写载荷目录用。
 
 ## 文件格式
 
 ```markdown
 ---
-id: my-payload
-name: 我的载荷
+id: workspace/team-conventions
+name: 团队协作约定
 source: https://example.com/original-author 或 "自写，2026-01"
 license: MIT
 ---
@@ -24,10 +50,17 @@ license: MIT
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `id` | 是 | 载荷标识，唯一。小写字母、数字、`-`、`_`，建议用 kebab-case。这是 `options.selected` 里写的值。 |
+| `id` | 是 | **= 相对本目录的路径去掉 `.md`**（如 `workspace/team-conventions`；顶层文件就是文件名）。构建校验 id 与路径一致，不一致直接失败。这是 `options.selected` 里写的值。 |
 | `name` | 是 | 下拉列表里显示的名字，可含中文和空格。 |
 | `source` | 是 | 来源。URL、作者名或「自写」+ 日期。**不允许留空**，构建会直接失败。 |
 | `license` | 是 | 许可证标识（`MIT`、`CC-BY-4.0`、`Apache-2.0`、`public-domain`、`self-authored` 等）。**不允许留空**。 |
+
+### 目录与 id
+
+- 支持分类子目录（`payloads/workspace/team-conventions.md`），id 带斜杠
+  （`workspace/team-conventions`），中间件查表走同一套 `hasOwnProperty` 逻辑，
+  原型链安全不受影响。
+- 目录名 / 文件名只允许小写字母、数字、`. _ -`（每一级单独校验）。
 
 字段值不要加引号以外的修饰；`key: value` 单行即可。正文里可以随意使用 `---`，
 只有文件**开头**的第一个 frontmatter 块会被解析。
@@ -46,7 +79,7 @@ license: MIT
 node scripts/build-payloads.mjs
 ```
 
-扫描 `payloads/*.md`，生成两个产物：
+递归扫描 `payloads/**/*.md`（含分类子目录），生成两个产物：
 
 | 产物 | 用途 |
 |---|---|

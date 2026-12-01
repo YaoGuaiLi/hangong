@@ -1,8 +1,10 @@
 ---
-id: example-code-style
-name: 代码风格约定（示例）
-source: 自写，2026-01，hangong 仓库示例
+id: workspace/code-style
+name: 代码风格约定
+category: workspace
+source: 自写，2026-01，hangong 仓库示例（v2.0 迁入本包）
 license: MIT
+tags: [代码风格, 错误处理, 测试]
 ---
 
 # 代码风格约定

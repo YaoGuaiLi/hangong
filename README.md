@@ -3,8 +3,10 @@
 > 载荷无关的网关系统提示词投递器 —— 把**你自己选的**系统提示词载荷，投递到经过
 > magpie 网关的每个请求里，按供应商 / 模型 / agent 定向生效。
 
-本仓库**不内置任何载荷**。`payloads/` 里只有两个中立示例（团队约定、代码风格），
-载荷由使用者自行提供，来源与授权自负。详见 [载荷来源声明](#载荷来源声明)。
+本仓库**不内置任何载荷**。`payloads/` 里的载荷默认由
+[hangong-prompt-pack](../hangong-prompt-pack)（提示词仓库）同步而来，载荷内容由
+使用者自行选择与负责，来源与授权自负。详见
+[提示词仓库与同步](#提示词仓库与同步)、[载荷来源声明](#载荷来源声明)。
 
 ---
 
@@ -59,13 +61,13 @@ magpie plugin add /path/to/hangong
 
 ```bash
 # 1) 选载荷（先用仓库里的示例试试）
-magpie plugin options hangong '{"selected":["example-team-conventions"]}'
+magpie plugin options hangong '{"selected":["workspace/team-conventions"]}'
 
 # 2) 只对 openai 生效
-magpie plugin options hangong '{"selected":["example-team-conventions"],"providers":["openai"]}'
+magpie plugin options hangong '{"selected":["workspace/team-conventions"],"providers":["openai"]}'
 
 # 3) 只在 gpt-4 系模型上前缀匹配，并追加到已有系统提示词之后
-magpie plugin options hangong '{"selected":["example-code-style"],"models":["gpt-4"],"position":"append"}'
+magpie plugin options hangong '{"selected":["workspace/code-style"],"models":["gpt-4"],"position":"append"}'
 
 # 4) 按目标覆盖：anthropic 追加 + 挂缓存断点，claude 换一份载荷
 magpie plugin options hangong '{"selected":["workspace/team-conventions"],"targets":{"provider:anthropic":{"position":"append","cache":true},"agent:claude":{"selected":["workspace/code-style"]}}}'
@@ -231,14 +233,60 @@ provider target 的 `selected` 甚至可以救活一个全局 `selected` 为空�
 
 ## 载荷
 
+### 提示词仓库与同步
+
+载荷的内容本体放在独立的提示词仓库
+[hangong-prompt-pack](../hangong-prompt-pack)（或你的任何 fork），本仓库只是
+**投递器**；两者之间的**唯一桥**是 `scripts/sync-pack.mjs`：
+
+```
+┌──────────────────────────┐      sync-pack（唯一桥）      ┌──────────────────────────┐
+│  hangong-prompt-pack     │  ── 镜像 categories/**/*.md ─▶  hangong                 │
+│  内容本体：载荷文本        │     只增改不删除，锁定来源     │  payloads/ → 构建内联表    │
+│  （分类 = 让模型做什么）   │     写 pack.lock.json         │  → 中间件按协议投递        │
+└──────────────────────────┘                               └──────────────────────────┘
+```
+
+- pack 是**内容本体**：载荷源文件、分类（按「载荷让模型做什么」分域，不按模型 /
+  供应商分）、构建产物 `dist/`。改内容在 pack 仓库里改。
+- hangong 是**投递器**：不关心载荷内容，只管查表、拼块、按协议落点注入。
+  改投递行为在本仓库里改。
+- sync 是**唯一桥**：`payloads/` 里的 pack 载荷一律来自 sync，不建议手改
+  （下次 sync 会覆盖）；本地自建载荷放 `payloads/` 顶层或自己的子目录，sync
+  永远不碰它们。
+
+用法：
+
+```bash
+# 首次：记录来源并拉取（git url 用 git clone --depth 1；本地路径直接读）
+node scripts/sync-pack.mjs ../hangong-prompt-pack
+# 等效：npm run sync -- ../hangong-prompt-pack
+
+# 之后：不带参数，默认拉取锁定来源的最新版（这是默认行为）
+node scripts/sync-pack.mjs
+
+# pack 里已不存在的载荷要清掉时才加 --prune（本地自建载荷永远不会被删）
+node scripts/sync-pack.mjs --prune
+```
+
+sync 的规则：
+
+| 规则 | 说明 |
+|---|---|
+| 只增改不删除 | pack 的 `categories/**/*.md` 镜像进 `payloads/`（保留分类子目录）；**本地自建载荷不会被 sync 清掉** |
+| 锁定来源 | 来源、pack 版本、syncedAt、每份载荷 sha256 记在 `pack.lock.json`；不带参数的 sync 拉的就是它 |
+| 幽灵记录 | pack 里删掉的载荷，普通 sync 会在锁里留 `missing:true` 记录（不删文件），之后的 `--prune` 才真正删 |
+| 自动构建 | sync 完自动跑 `scripts/build-payloads.mjs` 重新生成载荷表 |
+
 ### 格式与来源标注
 
-每个载荷是 `payloads/` 下的一个 `.md` 文件，frontmatter 标元数据，正文就是注入文本：
+每个载荷是 `payloads/` 下的一个 `.md` 文件（支持分类子目录），frontmatter 标元数据，
+正文就是注入文本：
 
 ```markdown
 ---
-id: my-payload
-name: 我的载荷
+id: workspace/team-conventions
+name: 团队协作约定
 source: https://example.com/original-author    # 或 "自写，2026-01"
 license: MIT
 ---
@@ -248,10 +296,13 @@ license: MIT
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `id` | 是 | 唯一标识，小写字母/数字/`._-`，就是 `selected` 里写的值 |
+| `id` | 是 | **= 相对 `payloads/` 的路径去掉 `.md`**（子目录文件带斜杠，如 `workspace/team-conventions`；顶层文件就是文件名）。构建校验 id 与路径一致。就是 `selected` 里写的值。 |
 | `name` | 是 | 下拉里显示的名字 |
 | `source` | 是 | 来源：URL、作者、或"自写 + 日期"。**留空构建失败** |
 | `license` | 是 | 许可证标识。**留空构建失败** |
+
+目录名 / 文件名每级只允许小写字母、数字、`. _ -`。带斜杠的 id 走中间件同一套
+`hasOwnProperty` 查表，原型链安全不受影响。
 
 **来源标注要求**：`source` 与 `license` 是硬性必填，构建脚本会校验。转载必须能说清
 出处与授权；改写别人的载荷要在 `source` 里写明"基于 X 改写"；拿不到授权、来源不明、
@@ -264,7 +315,7 @@ node scripts/build-payloads.mjs          # 生成
 node scripts/build-payloads.mjs --check  # 只校验产物是否与源一致（CI 用）
 ```
 
-扫描 `payloads/*.md`，生成两个**需要提交**的产物：
+递归扫描 `payloads/**/*.md`（含分类子目录），生成两个**需要提交**的产物：
 
 | 产物 | 用途 |
 |---|---|
@@ -284,7 +335,7 @@ node scripts/build-payloads.mjs --check  # 只校验产物是否与源一致（C
 ```json
 {
   "custom": [{ "id": "mine", "name": "我的团队约定", "text": "……" }],
-  "selected": ["custom:mine", "example-code-style"]
+  "selected": ["custom:mine", "workspace/code-style"]
 }
 ```
 
@@ -295,14 +346,15 @@ node scripts/build-payloads.mjs --check  # 只校验产物是否与源一致（C
 
 ## 载荷来源声明
 
-**本仓库不内置任何载荷。** `payloads/` 目录下只有两个由本项目自己撰写的**中立示例**
-（团队协作约定、代码风格约定），用来演示格式和跑通测试。它们不是产品功能的一部分，
-也不会默认生效（`selected` 默认空）。
+**本仓库不内置任何载荷。** `payloads/` 目录下的载荷由 sync-pack 从提示词仓库镜像而来
+（当前是 [hangong-prompt-pack](../hangong-prompt-pack) 的三份**中立**载荷：团队协作
+约定、代码风格约定、中文简洁技术写作），只是内容来源的默认值，不是产品功能的一部分，
+也不会默认生效（`selected` 默认空）。要换成你自己的 pack，sync 你自己的来源即可。
 
-使用者往 `payloads/` 里放什么、通过 `options.custom` 粘贴什么，由使用者自行负责：
-**载荷的来源、授权、合法性以及使用后果，均由使用者承担。** 本项目的作者不对第三方
-载荷的内容主张任何权利，也不对其使用后果负责。请遵守你所在司法辖区的法律、你所用
-模型服务商的服务条款，以及你所处环境的授权边界。
+使用者锁定的提示词仓库里有什么、往 `payloads/` 里放什么、通过 `options.custom` 粘贴
+什么，由使用者自行负责：**载荷的来源、授权、合法性以及使用后果，均由使用者承担。**
+本项目的作者不对第三方载荷的内容主张任何权利，也不对其使用后果负责。请遵守你所在
+司法辖区的法律、你所用模型服务商的服务条款，以及你所处环境的授权边界。
 
 ### 历史记录
 
@@ -364,13 +416,15 @@ node scripts/build-payloads.mjs --check  # 只校验产物是否与源一致（C
 零依赖，`node hangong.test.mjs`：
 
 ```bash
-node hangong.test.mjs     # 73/73 cases passed
+node hangong.test.mjs     # 101/101 cases passed
 ```
 
 覆盖注入点策略（onRequest / onProvider / 不双注入）、provider 不匹配、模型前缀与精确
 匹配、多载荷顺序与连接符、自定义载荷、原型链输入、四协议落点、chat 双 system 规避、
 gemini 字符串形态保留、responses 裸字符串 input、总闸、幂等标记三种形状、anthropic
-4 断点上限、构建产物 sha256 一致性。
+4 断点上限、按目标覆盖（targets 合并顺序 / 强制 provider 模式 / 非法 position /
+畸形输入）、提示词仓库同步（本地 fixture 拉取 / 只增改不删除 / --prune / 递归构建 /
+带斜杠 id 查表）、构建产物 sha256 一致性。
 
 ## 目录结构
 
@@ -414,9 +468,11 @@ protocol's own system-prompt slot — `anthropic.system`, the first `system`/`de
 message for `chat`, `responses.instructions`, `gemini.systemInstruction` — once per request,
 idempotently, and only where you asked it to.
 
-**This repository ships no payloads.** `payloads/` contains two neutral examples written for
-this project (team conventions, code style). You bring your own; provenance and licensing are
-yours to establish. The plugin injects nothing by default (`selected` defaults to `[]`).
+**This repository ships no payloads of its own.** `payloads/` mirrors the neutral
+examples from the [hangong-prompt-pack](../hangong-prompt-pack) repository via
+`scripts/sync-pack.mjs` (team conventions, code style, concise Chinese writing).
+You bring your own; provenance and licensing are yours to establish. The plugin
+injects nothing by default (`selected` defaults to `[]`).
 
 ### How the injection point is chosen
 
@@ -474,12 +530,23 @@ Filter order is fixed: `enabled` → agent → model → provider.
 
 ### Payloads and provenance
 
-Each payload is a Markdown file in `payloads/` with `id`, `name`, `source`, `license`
-frontmatter — `source` and `license` are **required**, and the build fails without them.
-`node scripts/build-payloads.mjs` generates `hangong-payloads.js` (imported by the middleware,
-includes a sha256 per payload) and `page/payloads.js` (list for the page). Both artifacts are
-committed because the runtime is **moejs**: no fs, no fetch, no timers, no `node_modules` —
-only relative imports of files inside the plugin directory.
+Payload content lives in a separate repository —
+[hangong-prompt-pack](../hangong-prompt-pack) (or any fork of it). Categories there
+are organized by **what the payload makes the model do**, not by model or provider.
+`node scripts/sync-pack.mjs` mirrors `categories/**/*.md` into `payloads/`
+(add/update only — local payloads are never touched; `--prune` removes ones the pack
+no longer has), records the pack version and a sha256 per payload in `pack.lock.json`,
+and re-runs the build. Run with no argument it pulls **the latest** from the locked
+source.
+
+Each payload is a Markdown file under `payloads/` (category subdirectories allowed)
+with `id` (relative path without `.md`), `name`, `category`, `source`, `license`
+frontmatter — `source` and `license` are **required**, and the build fails without
+them. `node scripts/build-payloads.mjs` scans recursively and generates
+`hangong-payloads.js` (imported by the middleware, includes a sha256 per payload)
+and `page/payloads.js` (list for the page). Both artifacts are committed because
+the runtime is **moejs**: no fs, no fetch, no timers, no `node_modules` — only
+relative imports of files inside the plugin directory.
 
 Anything you put in `payloads/` or paste into `options.custom` is your responsibility,
 including its provenance, licensing and lawful use.
