@@ -69,10 +69,13 @@ magpie plugin options hangong '{"selected":["workspace/team-conventions"],"provi
 # 3) 只在 gpt-4 系模型上前缀匹配，并追加到已有系统提示词之后
 magpie plugin options hangong '{"selected":["workspace/code-style"],"models":["gpt-4"],"position":"append"}'
 
-# 4) 按目标覆盖：anthropic 追加 + 挂缓存断点，claude 换一份载荷
-magpie plugin options hangong '{"selected":["workspace/team-conventions"],"targets":{"provider:anthropic":{"position":"append","cache":true},"agent:claude":{"selected":["workspace/code-style"]}}}'
+# 4) 按目标覆盖：anthropic 追加 + 挂缓存断点，claude 换一份载荷，某路由组关掉
+magpie plugin options hangong '{"selected":["workspace/team-conventions"],"targets":{"provider:anthropic":{"position":"append","cache":true},"agent:claude":{"selected":["workspace/code-style"]},"model:group/never-stuck":{"enabled":false}}}'
 
-# 5) 总闸
+# 5) 某供应商目标恢复注入（agent 层关了，provider 层救活）
+magpie plugin options hangong '{"enabled":false,"targets":{"agent:codex":{"enabled":true}}}'
+
+# 6) 总闸
 magpie plugin options hangong '{"enabled":false}'
 ```
 
@@ -161,9 +164,9 @@ magpie 给了两个 hook，能力边界不一样，这决定了整个注入策�
 | `position` | `"prepend"` \| `"append"` | `"prepend"` | 注入内容放在已有系统提示词的前面还是后面。`prepend` 的共享前缀更稳定，利于缓存。 |
 | `cache` | bool | `false` | anthropic 协议下是否给注入块挂 `cache_control: {type:"ephemeral"}` 断点。**默认关**：`system` 保持字符串形态，兼容性最好；显式 `{"cache": true}` 才开启（开 = 块数组 + 断点）。 |
 | `custom` | `[{id,name,text}]` | `[]` | 自定义载荷，由控制台页面写入。`selected` 里用 `custom:<id>` 选中。 |
-| `targets` | `{目标: 覆盖项}` | `{}` | 按目标覆盖（供应商 / agent 级）。键为 `provider:<id>` 或 `agent:<id>`，值是覆盖项，见[下一节](#按目标覆盖target)。 |
+| `targets` | `{目标: 覆盖项}` | `{}` | 按目标覆盖（供应商 / agent / 模型前缀级）。键为 `provider:<id>` / `agent:<id>` / `model:<prefix>`，值是覆盖项，见[下一节](#按目标覆盖targets)。 |
 
-**过滤器顺序固定**：`enabled` → agent（`agents` / `agents_off`）→ model → provider。
+**过滤器顺序固定**：`enabled`（可被 targets 逐层覆盖，见下一节）→ agent（`agents` / `agents_off`）→ model → provider。
 先便宜的后贵的，也让"关掉总闸"永远是最优先的短路。
 
 **agent 判定同时看 `ctx.agent` 和 `ctx.caller.agent`。** 经 Remote magpie 转发过来的
@@ -187,44 +190,67 @@ magpie 给了两个 hook，能力边界不一样，这决定了整个注入策�
 
 ### 按目标覆盖（targets）
 
-同一台网关后面不同的供应商 / agent 常常需要不同的注入参数。`options.targets` 允许
-按目标覆盖全局设置：
+同一台网关后面不同的供应商 / agent / 模型常常需要不同的注入参数。`options.targets` 允许
+按目标覆盖全局设置，**三种目标键**：
+
+| 键 | 判定时机 | 语义 |
+|---|---|---|
+| `provider:<id>` | 路由后（`onProvider`，按 `ctx.provider.id`） | **该供应商承接的请求**都注入 |
+| `agent:<id>` | 路由前（`onRequest`，按 `ctx.agent` / `ctx.caller.agent`） | **该 agent 发出的请求**都注入 |
+| `model:<prefix>` | 路由前（`onRequest`，按 `ctx.model` / `body.model` 前缀） | **请求模型命中该前缀**的都注入（路由组卡片存 `model:group/<id>`，magpie 里路由组就是以 `group/<id>` 为模型 id 请求的） |
 
 ```json
 {
   "selected": ["workspace/team-conventions"],
   "targets": {
     "provider:anthropic": { "position": "append", "cache": true },
-    "agent:claude": { "selected": ["workspace/code-style"], "separator": "\n\n" }
+    "agent:claude": { "selected": ["workspace/code-style"], "separator": "\n\n" },
+    "model:group/never-stuck": { "enabled": false },
+    "model:gpt": { "enabled": true, "position": "append" }
   }
 }
 ```
 
-键为 `provider:<id>` 或 `agent:<id>`；值是覆盖项，**可覆盖字段固定五个**：
-`selected` / `position` / `override` / `cache` / `separator`。其余字段（`enabled` /
-`agents` / `models` / `providers` 等闸门）不能按目标覆盖，始终按全局 options 判定。
+值是覆盖项，**可覆盖字段固定六个**：`enabled` / `selected` / `position` / `override` /
+`cache` / `separator`。其余字段（`agents` / `models` / `providers` 等列表闸门）不能按
+目标覆盖，始终按全局 options 判定。归一化只认三种键，未知键忽略；`enabled` 只认布尔。
 
 **合并顺序（从粗到细，逐层覆盖）**：
 
 ```
-全局 options ← agent target ← provider target
+全局 options ← agent target ← model target ← provider target
 ```
 
-provider 最具体、最后应用 —— **agent 与 provider 同时命中时 provider 赢**。
+越具体越后应用 —— model 覆盖 agent，provider 覆盖前面所有层。多个 model 前缀同时
+命中时取**最长**的那个（最具体）。前缀匹配不区分大小写。
+
+**`enabled` 是 targets 里唯一能动的「闸门」字段**：`{"enabled": false}` = 该目标
+不注入；`{"enabled": true}` = 恢复注入。规则：**任何一层显式 `false` 且没有被更
+具体层覆盖 → 整条跳过；默认（不写该字段）= 继承上一层；最具体层的显式布尔
+（无论真假）总是赢。** 例如：
+
+| 全局 | agent 层 | model 层 | provider 层 | 结果 |
+|---|---|---|---|---|
+| `true` | — | — | — | 注入 |
+| `false` | — | — | — | 不注入 |
+| `false` | `true` | — | — | 仅该 agent 注入 |
+| `true` | `false` | — | — | 该 agent 不注入，其余照常 |
+| `false` | `false` | `true` | — | 仅该 agent 且模型命中的注入 |
+| `true` | `false` | — | `true` | 仅命中该 provider 的注入（provider 救活 agent 的关） |
+| `true` | — | — | `false` | 只有命中该 provider 的不注入 |
 
 **`position` 只有 `"prepend"`（默认）和 `"append"` 两个值，不存在第三个**。传别的值
 按未设置处理：这一层的覆盖被丢弃，落到下一层的值；各层都未设置则默认 `prepend`。
 
-agent 身份在 `onRequest` 阶段就能判（`ctx.agent` + `ctx.caller.agent`，两个都看，
-与 agent 过滤同源），agent 覆盖在计划阶段直接并入。provider 身份只有路由之后
-（`onProvider`）才知道，所以：
+agent 身份与模型前缀都在 `onRequest` 阶段就能判，agent / model 覆盖在计划阶段直接
+并入。provider 身份只有路由之后（`onProvider`）才知道，所以：
 
 > **`targets` 里存在任何 `provider:*` 键时，注入强制走 provider 模式 —— 即使全局
 > `providers` 为空。** 这是明确的产品决定：provider 覆盖必须等路由后拿到
 > `ctx.provider.id` 才能判定，"空 = 全部供应商走 onRequest" 的默认路径在这里不适用。
 > 副作用：设了 provider target 后，**全部注入都发生在 `onProvider` 阶段**（包括
 > 没有被 target 命中的供应商，它们按全局设置注入）。不想要这个行为就别用
-> provider target，只用 agent target。
+> provider target，只用 agent / model target。**model 目标不改变注入模式。**
 
 provider target 的 `selected` 甚至可以救活一个全局 `selected` 为空的配置：全局没选
 载荷时，未命中 target 的供应商不注入，命中的那个按 target 的 `selected` 注入。
@@ -376,32 +402,60 @@ node scripts/build-payloads.mjs --check  # 只校验产物是否与源一致（C
 ## 控制台页面
 
 `page/index.html` + `page/app.js`，零依赖、零网络、零存储，全部读写走
-`magpie.options.get` / `magpie.options.set`。
+`magpie.options.get` / `magpie.options.set`。页面顶部**三枚选项卡**：
 
-- 顶部一个 `SCHEMA` 数组声明**所有**选项；渲染控件、读表单、写表单、脏检测四处都遍历它。
-  加一个选项 = 往 SCHEMA 里加一行。
-- 脏检测**先归一化再逐字段比较**（不直接 `JSON.stringify` 比字符串）：列表类字段排序后
-  比（顺序无关），载荷 `selected` 保留顺序比（顺序有意义），避免空白、键序、数组顺序
-  这些无关差异把"没改"误报成"改过"。
-- 控件：总开关、供应商多选（行式勾选，运行时直取 magpie）、**载荷行式勾选 + 顺序调整**（勾选
-  顺序 = 注入顺序，↑ / ↓ 调序，取消勾选即移除）、模型筛选 + 匹配方式、agent 白名单/排除、
-  自定义载荷列表（新增 / 删除）、override / position / cache、**按目标覆盖（targets）**——
-  选目标类型（供应商 / agent）+ id，勾选要覆盖的字段（载荷 / 位置 / 覆盖开关 / 缓存断点 / 连接符），
-  已有目标可展开编辑、可删除。
-- **列表数据来源**（桥接能力所限，两层）：
-  - **供应商**：运行时 `magpie.read("providers:list")` 直取（package.json 已声明
-    `magpie.page.permissions`），拿到的是当前 magpie 里真实存在的供应商 id+name；
-    旧版 magpie 无此能力或读取失败时，回退到构建时快照。
-  - **agent / 各供应商模型 / 路由组**：桥接不提供这些 read（只有 `providers:list` 和
-    `usage:summary` 两个权限名），改用**构建时提取**——`node scripts/extract-magpie-data.mjs`
-    从本机 magpie 状态（`~/.cache/magpie/agents-state.json`、`~/.config/magpie/providers.json`）
-    生成 `page/magpie-data.js`（31 个 agent、48 个供应商的模型表、5 个路由组，约 13 KB）。
-    换机器或 magpie 供应商变了就重跑一次 extract。
-- **UI 与 magpie 窗口同风格**：页面样式尽量留给 bridge 注入的基础样式（字体、颜色、按钮、
-  输入框），自己的 CSS 只做布局且全部用 `--magpie-*` 变量；`magpie.onTheme` 切换深浅色时
-  自动跟随。
-- 页面脚本是**普通 `<script>`**，不是 ES module —— 沙箱 iframe 里的模块 base 解析不可靠。
-- 添加自定义载荷会立刻写回，**下一个请求即生效**。
+### 供应商页
+
+- 列出**所有供应商 + 路由组**：供应商来自运行时 `magpie.read("providers:list")`
+  （`package.json` 已声明权限；拿到的是当前 magpie 里真实存在的 id+name），失败 /
+  旧版无此能力时回退到构建时快照 `page/magpie-data.js`（页面顶部显示回退提示）；
+  路由组来自快照的 `ROUTING_GROUPS`。
+- **卡片 / 列表双视图**（可切换，默认卡片），另有搜索框。
+- 每张卡可单独配置：右侧**三态开关**（继承 → 开 → 关，对应 targets 里的 `enabled`
+  覆盖：不写 = 继承全局，`true` = 强制注入，`false` = 强制不注入）；点卡片主体展开
+  配置抽屉：**载荷多选（行式勾选 + 顺序）**、position、override、cache、separator。
+- 卡片右上角**「清除配置」** = 删除该 target 条目，回到继承全局；已配置的卡片带
+  左侧 accent 竖条 + 「已配置」角标，一眼看出哪些目标有覆盖。
+- 路由组卡片的目标键是 `model:group/<id>`（见 targets 一节）。
+
+### Agent 页
+
+与供应商页同构，目标是 agent（快照 `AGENTS` + `page/agents.js` 静态名单按 id 合并）。
+**语义差别**（供应商页顶部也有同样的提示）：
+
+- **供应商目标** = 该供应商**承接**的请求都注入（路由之后判 `ctx.provider.id`）；
+- **agent 目标** = 该 agent **发出**的请求都注入（路由之前判 `ctx.agent` /
+  `ctx.caller.agent`，不改变注入点）。
+
+### 设置页
+
+- **插件级设置**：总开关 `enabled`、全局默认注入配置（全局载荷多选 + 顺序、
+  position、override、cache、separator、models + model_match）。
+- **高级全局筛选**（默认收起）：供应商定向白名单、agent 白名单 / 排除 —— 这些是
+  全局过滤器，与目标页的按目标覆盖相互独立。
+- **自定义载荷管理**：粘贴文本 + 起名即加入（`custom:<id>`），存 `options.custom`。
+- **信息区**：插件版本、载荷包来源 / 版本 / 同步时间 / 个数（构建时从
+  `pack.lock.json` 注入 `page/payloads.js` 的 `window.HG_PACK`，页面读它显示）、
+  今日调用数（`magpie.read("usage:summary", {period:"today"})`，已声明权限，
+  读失败或结构对不上就隐藏这一行）、命令行等效写法。
+
+### 共通行为
+
+- **选项卡只是视图，不是新数据**：三个页面最终写进同一个 `options` 结构
+  （`targets` 三种键 + 全局字段 + `custom`）。
+- **保存防抖**：`magpie.options.set` 每秒最多一次，所以任何改动先排队，**1 秒静默后
+  自动写回**（连续点几张卡的开关，1 秒内只 set 一次）；「立即保存」跳过等待马上写；
+  写入间隔不足 1 秒时自动排队补齐。
+- 脏检测**先归一化再逐字段比较**（不直接 `JSON.stringify` 比字符串）：列表类字段
+  排序后比（顺序无关），载荷 `selected` 保留顺序比（顺序有意义）。
+- 选项卡栏键盘可达（Tab 进入，方向键 / Home / End 切换）；`Ctrl/Cmd+S` 立即保存。
+- **UI 与 magpie 窗口同风格**：样式尽量留给 bridge 注入的基础样式（字体、颜色、
+  按钮、输入框），自己的 CSS 只做布局且全部用 `--magpie-*` 变量；`magpie.onTheme`
+  切换深浅色时自动跟随。行式卡片（左图标 + 名称 + 副标题，右开关）仿 magpie 的
+  供应商 / 路由组界面。
+- 页面脚本是**普通 `<script>`**，不是 ES module —— 沙箱 iframe 里的模块 base 解析
+  不可靠。
+- 添加自定义载荷后 1 秒静默即写回，下一个请求生效。
 
 页面**不能读写文件**，这是沙箱限制，不是没做。
 
@@ -428,15 +482,16 @@ node scripts/build-payloads.mjs --check  # 只校验产物是否与源一致（C
 零依赖，`node hangong.test.mjs`：
 
 ```bash
-node hangong.test.mjs     # 101/101 cases passed
+node hangong.test.mjs     # 123/123 cases passed
 ```
 
 覆盖注入点策略（onRequest / onProvider / 不双注入）、provider 不匹配、模型前缀与精确
 匹配、多载荷顺序与连接符、自定义载荷、原型链输入、四协议落点、chat 双 system 规避、
 gemini 字符串形态保留、responses 裸字符串 input、总闸、幂等标记三种形状、anthropic
-4 断点上限、按目标覆盖（targets 合并顺序 / 强制 provider 模式 / 非法 position /
-畸形输入）、提示词仓库同步（本地 fixture 拉取 / 只增改不删除 / --prune / 递归构建 /
-带斜杠 id 查表）、构建产物 sha256 一致性。
+4 断点上限、按目标覆盖（targets 合并顺序 全局←agent←model←provider / enabled 层叠
+覆盖 / model 前缀与路由组目标 / 强制 provider 模式 / 非法 position / 畸形输入）、
+提示词仓库同步（本地 fixture 拉取 / 只增改不删除 / --prune / 递归构建 / 带斜杠 id
+查表）、构建产物 sha256 一致性。
 
 ## 目录结构
 
@@ -445,9 +500,9 @@ hangong.middleware.js   # 中间件本体（onRequest + onProvider）
 hangong-payloads.js     # 构建产物：载荷表 + LIMITS + MARKER（勿手改）
 payloads/               # 载荷源文件（*.md + README 说明）
 page/
-  index.html            # 控制台页面
-  app.js                # SCHEMA 驱动的页面逻辑
-  payloads.js           # 构建产物：页面用载荷清单（勿手改）
+  index.html            # 控制台页面（三选项卡：供应商 / Agent / 设置）
+  app.js                # 页面逻辑（目标卡 + 抽屉编辑器 + 防抖保存）
+  payloads.js           # 构建产物：页面用载荷清单 + pack 元数据（勿手改）
   agents.js             # 已知 agent 名单（输入建议用）
   magpie-data.js        # 构建产物：本机 magpie 状态快照（agent/模型/路由组，勿手改）
 scripts/build-payloads.mjs   # 载荷构建链
@@ -538,9 +593,9 @@ behaviour cannot silently cause double injection. If `ctx.state` were not shared
 | `position` | `"prepend"`\/`"append"` | `"prepend"` | Before or after an existing system prompt |
 | `cache` | bool | `false` | anthropic `cache_control` breakpoint (max 4, never fights for one). **Off by default**: `system` stays a string for best compatibility; explicit `{"cache": true}` enables it (block array + breakpoint) |
 | `custom` | `[{id,name,text}]` | `[]` | Custom payloads written by the control page |
-| `targets` | `{target: overrides}` | `{}` | Per-target overrides, keyed `provider:<id>` or `agent:<id>`; overridable fields: `selected` / `position` / `override` / `cache` / `separator`. Merge order: global ← agent ← provider (provider wins). `position` only accepts `"prepend"` / `"append"` — anything else is treated as unset. Any `provider:*` key forces injection to happen in `onProvider` (see above) |
+| `targets` | `{target: overrides}` | `{}` | Per-target overrides, keyed `provider:<id>` / `agent:<id>` / `model:<prefix>`; overridable fields: `enabled` / `selected` / `position` / `override` / `cache` / `separator`. Merge order: global ← agent ← model ← provider (most specific wins). `enabled` is layer-stackable: any explicit `false` not overridden by a more specific layer skips the request; the most specific explicit boolean always wins. Model targets prefix-match `ctx.model` (fallback `body.model`); routing-group cards store `model:group/<id>`. `position` only accepts `"prepend"` / `"append"` — anything else is treated as unset. Any `provider:*` key forces injection to happen in `onProvider` (see above); model targets do not. |
 
-Filter order is fixed: `enabled` → agent → model → provider.
+Filter order is fixed: `enabled` (layer-stacked by targets: global ← agent ← model ← provider) → agent → model → provider.
 
 ### Payloads and provenance
 
@@ -569,7 +624,11 @@ including its provenance, licensing and lawful use.
 
 The control page runs in a `sandbox="allow-scripts"` iframe with no network and no storage,
 so custom payloads live in `options.custom` (i.e. `plugins.json`) and cannot be read from or
-written to files. `cache` is **off by default**, so `body.system` keeps its string form for best
+written to files. `magpie.options.set` is rate-limited to one call per second, so the page
+debounces writes: edits queue up and auto-save after 1s of quiet (or the *Save now* button);
+consecutive card toggles within a second produce a single `set`. Provider and agent cards
+override global settings per target; the tabs are views over the same `options` object, not
+new data. `cache` is **off by default**, so `body.system` keeps its string form for best
 compatibility; with `cache: true` it becomes a text-block array when a request had no system
 prompt (required to carry `cache_control`) — keep it off for strict Anthropic-compatible
 endpoints that only accept a string. One injection per request: multiple payloads are joined

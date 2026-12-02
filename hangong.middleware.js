@@ -713,7 +713,7 @@ export function onProvider(body, ctx) {
     if (plan.skip) return
     if (plan.mode !== "provider") return // onRequest 已经注入（或该在那边注入）→ 这里不动
     if (!providerMatches(plan.providers, ctx)) return
-    // provider target 命中 → 覆盖并进基准后重算整块（全局 ← agent ← provider）
+    // provider target 命中 → 覆盖并进基准后重算整块（全局 ← agent ← model ← provider）
     return inject(body, effectivePlan(plan, ctx))
   } catch {
     return
