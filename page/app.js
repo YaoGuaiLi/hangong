@@ -1226,16 +1226,25 @@ function srow(card, spec) {
   return body
 }
 
+// 表头总开关：与 options.enabled 同一份数据（instances.enabled 的唯一实例）
+function mountHeaderSwitch() {
+  const host = $("hsw")
+  host.textContent = ""
+  const label = document.createElement("span")
+  label.className = "hsw-label"
+  label.textContent = "总开关"
+  host.appendChild(label)
+  instances.enabled = makeSwitch({ label: "总开关" }, true)
+  host.appendChild(instances.enabled.el)
+}
+
 function mountSettings() {
   const host = $("panel-settings")
   host.textContent = ""
 
-  // ── 总开关 ──
-  const card1 = scard("插件", "总闸关掉后中间件两个 hook 都不动，请求原样放行。")
-  const body1 = srow(card1, { key: "enabled", label: "总开关", hint: "关掉后不注入任何请求。供应商 / agent 目标里的 enabled 覆盖可以单独救活某个目标（合并顺序：全局 ← agent ← model ← provider）。" })
-  instances.enabled = makeSwitch({ label: "总开关" }, true)
-  body1.appendChild(instances.enabled.el)
-  host.appendChild(card1)
+  // ── 总开关已在表头（mountHeaderSwitch）——这里只留说明卡 ──
+  const card0 = scard("插件", "总开关在页面顶部标题栏。关掉后中间件两个 hook 都不动，请求原样放行；供应商 / agent 目标里的 enabled 覆盖可以单独救活某个目标（合并顺序：全局 ← agent ← model ← provider）。")
+  host.appendChild(card0)
 
   // ── 全局默认注入 ──
   const card2 = scard("全局默认注入", "所有没有被目标覆盖的请求都用这份默认配置。")
@@ -1828,6 +1837,7 @@ async function initBridge() {
 async function main() {
   $("ver").textContent = "v" + VERSION
 
+  mountHeaderSwitch()
   mountTabs()
   mountSettings()
 

@@ -49,9 +49,11 @@
   .wrap { max-width: 860px; margin: 0 auto; }
   code { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
 
-  header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
+  header { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
   h1 { font-size: 19px; margin: 0; font-weight: 650; }
   .ver { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .hsw { display: flex; align-items: center; gap: 7px; margin-left: 4px; }
+  .hsw .hsw-label { font-size: 12px; color: var(--muted); }
   .bridge { margin-left: auto; font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); display: inline-block; }
   .bridge.on .dot { background: var(--green); }
@@ -258,6 +260,7 @@
   <header>
     <h1>汉宫 · 载荷投递控制台</h1>
     <span class="ver" id="ver"></span>
+    <span class="hsw" id="hsw"><span class="hsw-label">总开关</span></span>
     <span class="bridge" id="bridge"><span class="dot"></span><span id="bridgeText">连接中…</span></span>
   </header>
   <p class="lede">
