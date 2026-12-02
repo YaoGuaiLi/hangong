@@ -1,7 +1,7 @@
 {
-  "source": "../hangong-prompt-pack",
+  "source": "https://github.com/YaoGuaiLi/hangong-prompt-pack.git",
   "version": "0.1.0",
-  "syncedAt": "2026-12-01T16:31:18.237Z",
+  "syncedAt": "2026-12-02T01:12:26.417Z",
   "payloads": {
     "workspace/code-style": {
       "file": "workspace/code-style.md",
