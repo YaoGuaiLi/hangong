@@ -1226,7 +1226,9 @@ function srow(card, spec) {
   return body
 }
 
-// 表头总开关：与 options.enabled 同一份数据（instances.enabled 的唯一实例）
+// 表头总开关：与 options.enabled 同一份数据（instances.enabled 的唯一实例）。
+// 关闭方向带例外确认：存在 enabled:true 的目标覆盖时，弹对话框让用户选
+// 「保留例外」或「同时关闭它们」——改写只发生在用户显式选择之后。
 function mountHeaderSwitch() {
   const host = $("hsw")
   host.textContent = ""
@@ -1234,8 +1236,127 @@ function mountHeaderSwitch() {
   label.className = "hsw-label"
   label.textContent = "总开关"
   host.appendChild(label)
-  instances.enabled = makeSwitch({ label: "总开关" }, true)
-  host.appendChild(instances.enabled.el)
+  const sw = makeSwitch({ label: "总开关" }, true)
+  instances.enabled = sw
+  // 拦截关闭：capture 阶段先于 makeSwitch 自己的翻转 handler 执行。
+  // 此时 sw.read() 还是点击前的值：true = 用户在关闭方向 → 查例外。
+  sw.el.addEventListener("click", (ev) => {
+    if (sw.read() !== true) return // 当前是关 → 用户要开，不用确认
+    const exceptions = activeExceptions()
+    if (!exceptions.length) return // 无例外，正常关闭（让 makeSwitch 翻转）
+    // 有例外：吞掉这次点击（makeSwitch 不翻转），改走确认流
+    ev.stopImmediatePropagation()
+    ev.preventDefault()
+    confirmDisableWithExceptions(exceptions)
+  }, true)
+  host.appendChild(sw.el)
+}
+
+// 当前显式 enabled:true 的目标覆盖（全局关掉后它们仍会注入 = 例外）
+function activeExceptions() {
+  const out = []
+  for (const key of Object.keys(state.targets)) {
+    const ov = state.targets[key]
+    if (ov && typeof ov === "object" && ov.enabled === true) {
+      out.push({ key: key, name: targetDisplayName(key) })
+    }
+  }
+  return out
+}
+
+function targetDisplayName(key) {
+  const sep = key.indexOf(":")
+  const kind = key.slice(0, sep)
+  const id = key.slice(sep + 1)
+  const kindName = kind === "provider" ? "供应商" : kind === "agent" ? "Agent" : "模型"
+  return kindName + " " + id
+}
+
+// 确认对话框：保留例外 / 同时关闭它们 / 取消
+function confirmDisableWithExceptions(exceptions) {
+  const overlay = document.createElement("div")
+  overlay.className = "dlg-overlay"
+  const box = document.createElement("div")
+  box.className = "dlg"
+  box.setAttribute("role", "dialog")
+  box.setAttribute("aria-modal", "true")
+  box.setAttribute("aria-label", "关闭总开关")
+
+  const title = document.createElement("div")
+  title.className = "dlg-title"
+  title.textContent = "关闭总开关？"
+  box.appendChild(title)
+
+  const body = document.createElement("div")
+  body.className = "dlg-body"
+  const names = exceptions.map((e) => e.name).join("、")
+  body.textContent = exceptions.length + " 个目标设为「开」，关闭总开关后它们仍会注入：" + names + "。"
+  box.appendChild(body)
+
+  const btns = document.createElement("div")
+  btns.className = "dlg-btns"
+  box.appendChild(btns)
+  const mk = (text, cls, fn) => {
+    const b = document.createElement("button")
+    b.type = "button"
+    b.className = cls
+    b.textContent = text
+    b.addEventListener("click", fn)
+    btns.appendChild(b)
+    return b
+  }
+  mk("取消", "ghost", () => overlay.remove())
+  mk("同时关闭它们", "ghost", () => {
+    for (const e of exceptions) {
+      const ov = state.targets[e.key]
+      if (ov && typeof ov === "object") ov.enabled = false
+      else state.targets[e.key] = { enabled: false }
+    }
+    instances.enabled.write(false)
+    onChange()
+    updateExceptionBar()
+    // 卡片三态显示与 state 同步：重建两个目标面板
+    renderProvidersPanel()
+    renderAgentsPanel()
+    overlay.remove()
+    toast("总开关与例外已全部关闭", "ok")
+  })
+  const keep = mk("保留例外", "primary", () => {
+    instances.enabled.write(false)
+    onChange()
+    updateExceptionBar()
+    overlay.remove()
+    toast("总开关已关；" + exceptions.length + " 个例外仍生效", "warn", 4200)
+  })
+  overlay.appendChild(box)
+  document.body.appendChild(overlay)
+  overlay.addEventListener("click", (ev) => { if (ev.target === overlay) overlay.remove() })
+  keep.focus()
+}
+
+// 黄条：总开关关闭 + 存在 enabled:true 例外时常驻显示
+let exceptionBarEl = null
+function updateExceptionBar() {
+  let bar = exceptionBarEl
+  if (!bar) {
+    bar = document.createElement("div")
+    bar.className = "excbar"
+    bar.setAttribute("role", "alert")
+    exceptionBarEl = bar
+    const lede = document.querySelector(".lede")
+    if (lede && lede.nextSibling) lede.parentNode.insertBefore(bar, lede.nextSibling)
+    else if (lede) lede.parentNode.appendChild(bar)
+    else document.querySelector(".wrap").prepend(bar)
+  }
+  const off = !instances.enabled || !instances.enabled.read ? true : !instances.enabled.read()
+  const exceptions = activeExceptions()
+  if (off && exceptions.length) {
+    bar.textContent = "⚠ 总开关已关，但 " + exceptions.length + " 个例外仍生效：" +
+      exceptions.map((e) => e.name).join("、")
+    bar.hidden = false
+  } else {
+    bar.hidden = true
+  }
 }
 
 function mountSettings() {
@@ -1620,6 +1741,7 @@ function updateBar() {
   $("stat").textContent = dirtyBit + savedBit + summarize()
   const cmd1 = $("cmd1")
   if (cmd1) cmd1.textContent = commandPreview()
+  updateExceptionBar()
 }
 
 /* ─────────────────────────── toast ─────────────────────────── */
