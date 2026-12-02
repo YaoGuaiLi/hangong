@@ -6,7 +6,7 @@
 <title>汉宫 · 载荷投递控制台</title>
 <!-- magpie 宿主注入的桥接层；独立预览时不存在，app.js 会降级 -->
 <script src="_magpie/bridge.js"></script>
-<!-- 构建产物：载荷清单 + 上限常量（普通脚本，不是 ES module） -->
+<!-- 构建产物：载荷清单 + 上限常量 + pack 元数据（普通脚本，不是 ES module） -->
 <script src="payloads.js"></script>
 <!-- 构建产物：本机 magpie 状态提取的 agent / 供应商 / 模型 / 路由组快照 -->
 <script src="magpie-data.js"></script>
@@ -46,7 +46,7 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; background: var(--bg); color: var(--fg); }
   body { padding: 22px 18px 90px; font: 14px/1.6 var(--font); }
-  .wrap { max-width: 760px; margin: 0 auto; }
+  .wrap { max-width: 860px; margin: 0 auto; }
   code { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
 
   header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
@@ -55,22 +55,102 @@
   .bridge { margin-left: auto; font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); display: inline-block; }
   .bridge.on .dot { background: var(--green); }
-  .lede { color: var(--muted); font-size: 13px; margin: 0 0 18px; }
+  .lede { color: var(--muted); font-size: 13px; margin: 0 0 6px; }
 
-  /* 行式卡片：左标签 + 说明，右控件 */
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 0 16px; margin-bottom: 14px; }
-  .field { padding: 14px 0; border-bottom: 1px solid var(--line); }
-  .field:last-child { border-bottom: 0; }
-  .row { display: flex; align-items: flex-start; gap: 14px; }
+  /* ── 选项卡栏 ── */
+  .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin: 14px 0 16px; }
+  .tabs button {
+    font: inherit; font-size: 14px; border: 0; background: transparent; color: var(--muted);
+    padding: 7px 16px 9px; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px;
+    border-radius: 8px 8px 0 0;
+  }
+  .tabs button:hover { color: var(--fg); background: var(--card); }
+  .tabs button[aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  .tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+  /* ── 目标卡片（供应商 / agent / 路由组） ── */
+  .toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+  .toolbar .search { flex: 1; min-width: 150px; max-width: 300px; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .seg button {
+    font: inherit; font-size: 12.5px; border: 0; background: var(--bg); color: var(--muted);
+    padding: 4px 12px; cursor: pointer;
+  }
+  .seg button + button { border-left: 1px solid var(--line); }
+  .seg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .syncchip { font-size: 12px; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
+  .syncchip .dot { width: 6px; height: 6px; }
+  .tabnote { color: var(--muted); font-size: 12.5px; margin: 0 0 12px; }
+  .notice {
+    border: 1px solid var(--line); border-left: 3px solid var(--amber);
+    background: var(--card); color: var(--muted); font-size: 12.5px;
+    padding: 8px 12px; border-radius: 8px; margin-bottom: 12px;
+  }
+
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(252px, 1fr)); gap: 10px; }
+  .cards.listview { display: block; }
+  .cards.listview .tcard2 { margin-bottom: 10px; }
+  .grouphead { grid-column: 1 / -1; font-size: 12px; font-weight: 600; color: var(--muted); margin: 6px 0 0; }
+
+  .tcard2 { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 11px 13px; }
+  .tcard2.configured { border-left: 3px solid var(--accent); }
+  .tcard2 .thead { display: flex; align-items: center; gap: 10px; cursor: pointer; border-radius: 8px; }
+  .avatar {
+    flex: none; width: 30px; height: 30px; border-radius: 50%;
+    background: var(--accent-soft); color: var(--accent);
+    display: flex; align-items: center; justify-content: center; font-weight: 650; font-size: 13px;
+    overflow: hidden;
+  }
+  .tmain { flex: 1; min-width: 0; }
+  .tname { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tname .tbadge {
+    display: none; vertical-align: 1px; margin-left: 6px; padding: 1px 7px; border-radius: 999px;
+    background: var(--accent); color: var(--accent-fg); font-size: 10.5px; font-weight: 600;
+  }
+  .tcard2.configured .tname .tbadge { display: inline-block; }
+  .tsub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tclear {
+    flex: none; font: inherit; font-size: 11.5px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--muted); border-radius: 6px; padding: 2px 8px; cursor: pointer;
+    display: none;
+  }
+  .tcard2.configured .tclear { display: inline-block; }
+  .tclear:hover { color: var(--accent); border-color: var(--accent); }
+  .tctl { flex: none; display: flex; flex-direction: column; align-items: center; gap: 3px; }
+
+  /* 三态开关：关（左）· 继承（中，虚线轨道）· 开（右，accent） */
+  .ts3 { flex: none; width: 46px; height: 22px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg); position: relative; cursor: pointer; }
+  .ts3::after {
+    content: ""; position: absolute; top: 2px; width: 16px; height: 16px; border-radius: 50%;
+    background: var(--muted); transition: left .16s, background .16s;
+  }
+  .ts3[data-state="off"]::after { left: 3px; }
+  .ts3[data-state="inherit"] { border-style: dashed; }
+  .ts3[data-state="inherit"]::after { left: 14px; opacity: .55; }
+  .ts3[data-state="on"] { background: var(--accent); border-color: var(--accent); border-style: solid; }
+  .ts3[data-state="on"]::after { left: 27px; background: var(--accent-fg); }
+  .ts3:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .tstate { font-size: 10.5px; color: var(--muted); min-width: 36px; text-align: center; line-height: 1.2; }
+  .tstate.on { color: var(--accent); font-weight: 600; }
+
+  /* 展开抽屉 */
+  .drawer { display: none; border-top: 1px solid var(--line); margin-top: 11px; padding-top: 12px; }
+  .tcard2.open .drawer { display: block; animation: hgslide .18s ease; }
+  @keyframes hgslide { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+
+  /* 设置卡片与行 */
+  .scard { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 4px 16px; margin-bottom: 14px; }
+  .scard > .stitle { font-size: 13.5px; font-weight: 650; padding: 12px 0 2px; }
+  .srow { display: flex; align-items: flex-start; gap: 14px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+  .scard > .srow:last-child, .scard > div:last-child .srow:last-child { border-bottom: 0; }
   .fmain { flex: 0 0 250px; }
-  .fbody { flex: 1; min-width: 0; margin-top: 9px; }
-  .row .fbody { margin-top: 0; }
+  .fbody { flex: 1; min-width: 0; }
   .flabel { font-weight: 600; font-size: 13.5px; }
   .fhint { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
   .fkey { color: var(--muted); font-size: 11.5px; font-family: ui-monospace, Consolas, monospace; }
-  @media (max-width: 640px) { .row { flex-direction: column; } .fmain { flex: none; width: auto; } }
+  @media (max-width: 640px) { .srow { flex-direction: column; } .fmain { flex: none; width: auto; } }
 
-  /* magpie 风格开关（bridge 不注入 toggle，自己画，颜色全走 accent） */
+  /* magpie 风格二态开关（bridge 不注入 toggle，自己画，颜色全走 accent） */
   .switch {
     width: 42px; height: 24px; border-radius: 999px; border: 1px solid var(--line);
     background: var(--bg); position: relative; cursor: pointer; flex: none; margin-top: 2px;
@@ -81,9 +161,10 @@
   }
   .switch[aria-checked="true"] { background: var(--accent); border-color: var(--accent); }
   .switch[aria-checked="true"]::after { transform: translateX(18px); background: var(--accent-fg); }
+  .switch:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   /* 行式多选清单（载荷 / 供应商 / agent）：每行名称 + 副信息，右侧勾选 */
-  .plist { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; max-height: 300px; overflow-y: auto; }
+  .plist { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; max-height: 300px; overflow-y: auto; background: var(--bg); }
   .prow { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-bottom: 1px solid var(--line); cursor: pointer; }
   .prow:last-child { border-bottom: 0; }
   .prow.on { background: var(--accent-soft); }
@@ -106,10 +187,11 @@
   /* 自由填写入口（供应商 / agent / 目标 id） */
   .vadd { display: flex; gap: 8px; margin-top: 8px; }
   .vadd input { flex: 1; min-width: 0; }
+  .vadd select { flex: none; max-width: 120px; }
   .vadd button { flex: none; font: inherit; font-size: 13px; border-radius: 8px; padding: 6px 14px; cursor: pointer; }
   .empty { color: var(--muted); font-size: 12.5px; margin-top: 8px; }
 
-  /* 已选项（自定义载荷列表 / 目标列表）与目标编辑器 */
+  /* 自定义载荷列表 */
   .clist { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
   .crow { display: flex; align-items: center; gap: 10px; border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; background: var(--bg); }
   .crow .cname { flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -120,26 +202,32 @@
   }
   .crow button:hover, .trow button:hover { color: var(--accent); border-color: var(--accent); }
 
-  .trow { border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; background: var(--bg); }
-  .trow .crow { border: 0; padding: 0; background: transparent; }
-  .tcards { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
-  .tcard {
-    font: inherit; font-size: 12.5px; cursor: pointer; line-height: 1.5;
-    border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px;
-    background: var(--bg); color: var(--fg);
-  }
-  .tcard:hover { border-color: var(--accent); color: var(--accent); }
-
-  .ovline { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+  /* 抽屉 / 目标编辑器里的覆盖行 */
+  .ovline { display: flex; align-items: center; gap: 10px; margin: 8px 0; flex-wrap: wrap; }
   .ovline input[type="checkbox"] { flex: none; margin: 0; accent-color: var(--accent); }
   .ovlabel { flex: none; width: 150px; font-size: 12.5px; color: var(--muted); }
-  .ovctl { flex: 1; min-width: 0; }
+  .ovctl { flex: 1; min-width: 120px; }
   .ovctl select { max-width: 180px; }
 
   .addbox { margin-top: 12px; border-top: 1px dashed var(--line); padding-top: 12px; }
-  .addbox .arow { display: flex; gap: 8px; margin-bottom: 8px; }
+  .addbox .arow { display: flex; gap: 8px; margin-bottom: 8px; align-items: center; }
   .addbox .count { color: var(--muted); font-size: 11.5px; text-align: right; margin-top: 4px; }
   textarea { resize: vertical; min-height: 84px; font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+
+  /* 信息区 */
+  .kv { display: flex; gap: 10px; font-size: 12.5px; padding: 3px 0; }
+  .kv .k { flex: none; width: 110px; color: var(--muted); }
+  .kv .v { flex: 1; min-width: 0; word-break: break-all; }
+  details.cmd { margin-top: 8px; }
+  details.cmd summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+  details.cmd pre {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+    padding: 10px; overflow-x: auto; font-size: 12px; font-family: ui-monospace, Consolas, monospace;
+  }
+
+  /* 加载骨架 */
+  .skel { height: 58px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); animation: hgpulse 1.1s ease infinite; }
+  @keyframes hgpulse { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
 
   /* 底部状态条与 toast */
   .bar {
@@ -162,12 +250,7 @@
   .toast.ok { background: var(--green); color: var(--bg); }
   .toast.warn { background: var(--amber); color: var(--bg); }
 
-  details.cmd { margin-top: 4px; }
-  details.cmd summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
-  details.cmd pre {
-    background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
-    padding: 10px; overflow-x: auto; font-size: 12px; font-family: ui-monospace, Consolas, monospace;
-  }
+  .hidden { display: none !important; }
 </style>
 </head>
 <body>
@@ -178,27 +261,27 @@
     <span class="bridge" id="bridge"><span class="dot"></span><span id="bridgeText">连接中…</span></span>
   </header>
   <p class="lede">
-    载荷无关的网关系统提示词投递器。选好载荷与生效范围，保存后下一个请求即生效。
-    本插件不内置任何载荷 —— 载荷来自 <code>payloads/</code> 构建产物，或你在这里粘贴的自定义载荷。
+    载荷无关的网关系统提示词投递器。供应商 / Agent 页按目标覆盖全局设置，设置页管全局默认。
+    保存后下一个请求即生效。本插件不内置任何载荷 —— 载荷来自 <code>payloads/</code> 构建产物，
+    或你在设置页粘贴的自定义载荷。
   </p>
 
-  <!-- 所有控件由 app.js 按 SCHEMA 顺序生成：一份声明，读表单/写表单/脏检测三处共用 -->
-  <div class="card" id="fields"></div>
-
-  <div class="card">
-    <details class="cmd">
-      <summary>命令行等效写法</summary>
-      <pre id="cmd1">magpie plugin options hangong '{"selected":["workspace/team-conventions"]}'</pre>
-      <pre id="cmd2">magpie plugin options hangong --reset</pre>
-    </details>
+  <div class="tabs" role="tablist" aria-label="配置视图" id="tablist">
+    <button type="button" role="tab" id="tab-providers" aria-controls="panel-providers" aria-selected="true">供应商</button>
+    <button type="button" role="tab" id="tab-agents" aria-controls="panel-agents" aria-selected="false" tabindex="-1">Agent</button>
+    <button type="button" role="tab" id="tab-settings" aria-controls="panel-settings" aria-selected="false" tabindex="-1">设置</button>
   </div>
+
+  <section role="tabpanel" id="panel-providers" aria-labelledby="tab-providers"></section>
+  <section role="tabpanel" id="panel-agents" aria-labelledby="tab-agents" hidden></section>
+  <section role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden></section>
 </div>
 
 <div class="bar">
   <div class="wrap">
     <span class="stat" id="stat"></span>
     <button class="ghost" id="reset" disabled>还原</button>
-    <button class="primary" id="save" disabled>保存</button>
+    <button class="primary" id="save" disabled>立即保存</button>
   </div>
 </div>
 
