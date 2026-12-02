@@ -1,6 +1,6 @@
 {
   "name": "hangong",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "汉宫 (Han Gong) v2 · 载荷无关的网关系统提示词投递器 | Payload-agnostic system-prompt delivery for the magpie gateway: bring your own payloads, target by provider, model or agent. 网关中间件 + 原生控制台页面",
   "type": "module",
   "files": [
@@ -16,7 +16,9 @@
     "pack.lock.json",
     "assets/icon.svg",
     "docs/architecture.svg",
-    "docs/sequence.svg"
+    "docs/sequence.svg",
+    "page/magpie-data.js",
+    "scripts/extract-magpie-data.mjs"
   ],
   "keywords": [
     "magpie",
@@ -62,13 +64,17 @@
         "ja": "漢宮"
       },
       "file": "page/index.html",
-      "icon": "assets/icon.svg"
+      "icon": "assets/icon.svg",
+      "permissions": [
+        "providers:list"
+      ]
     }
   },
   "scripts": {
     "test": "node hangong.test.mjs",
     "build": "node scripts/build-payloads.mjs",
     "build:check": "node scripts/build-payloads.mjs --check",
-    "sync": "node scripts/sync-pack.mjs"
+    "sync": "node scripts/sync-pack.mjs",
+    "extract": "node scripts/extract-magpie-data.mjs"
   }
 }

@@ -383,11 +383,23 @@ node scripts/build-payloads.mjs --check  # 只校验产物是否与源一致（C
 - 脏检测**先归一化再逐字段比较**（不直接 `JSON.stringify` 比字符串）：列表类字段排序后
   比（顺序无关），载荷 `selected` 保留顺序比（顺序有意义），避免空白、键序、数组顺序
   这些无关差异把"没改"误报成"改过"。
-- 控件：总开关、供应商多选（`<select multiple>`）、载荷多选下拉 + 顺序调整（↑ / ↓ / ×）、
-  模型筛选 + 匹配方式、agent 白名单/排除、自定义载荷列表（新增 / 删除）、
-  override / position / cache、**按目标覆盖（targets）**——选目标类型（供应商 / agent，
-  复用卡片式选择）+ id，勾选要覆盖的字段（载荷 / 位置 / 覆盖开关 / 缓存断点 / 连接符），
+- 控件：总开关、供应商多选（行式勾选，运行时直取 magpie）、**载荷行式勾选 + 顺序调整**（勾选
+  顺序 = 注入顺序，↑ / ↓ 调序，取消勾选即移除）、模型筛选 + 匹配方式、agent 白名单/排除、
+  自定义载荷列表（新增 / 删除）、override / position / cache、**按目标覆盖（targets）**——
+  选目标类型（供应商 / agent）+ id，勾选要覆盖的字段（载荷 / 位置 / 覆盖开关 / 缓存断点 / 连接符），
   已有目标可展开编辑、可删除。
+- **列表数据来源**（桥接能力所限，两层）：
+  - **供应商**：运行时 `magpie.read("providers:list")` 直取（package.json 已声明
+    `magpie.page.permissions`），拿到的是当前 magpie 里真实存在的供应商 id+name；
+    旧版 magpie 无此能力或读取失败时，回退到构建时快照。
+  - **agent / 各供应商模型 / 路由组**：桥接不提供这些 read（只有 `providers:list` 和
+    `usage:summary` 两个权限名），改用**构建时提取**——`node scripts/extract-magpie-data.mjs`
+    从本机 magpie 状态（`~/.cache/magpie/agents-state.json`、`~/.config/magpie/providers.json`）
+    生成 `page/magpie-data.js`（31 个 agent、48 个供应商的模型表、5 个路由组，约 13 KB）。
+    换机器或 magpie 供应商变了就重跑一次 extract。
+- **UI 与 magpie 窗口同风格**：页面样式尽量留给 bridge 注入的基础样式（字体、颜色、按钮、
+  输入框），自己的 CSS 只做布局且全部用 `--magpie-*` 变量；`magpie.onTheme` 切换深浅色时
+  自动跟随。
 - 页面脚本是**普通 `<script>`**，不是 ES module —— 沙箱 iframe 里的模块 base 解析不可靠。
 - 添加自定义载荷会立刻写回，**下一个请求即生效**。
 
@@ -437,7 +449,9 @@ page/
   app.js                # SCHEMA 驱动的页面逻辑
   payloads.js           # 构建产物：页面用载荷清单（勿手改）
   agents.js             # 已知 agent 名单（输入建议用）
+  magpie-data.js        # 构建产物：本机 magpie 状态快照（agent/模型/路由组，勿手改）
 scripts/build-payloads.mjs   # 载荷构建链
+scripts/extract-magpie-data.mjs  # 从本机 magpie 状态提取 page/magpie-data.js
 hangong.test.mjs        # 零依赖测试
 assets/hangong-prompt.md     # 历史产物：v5.2 源文本（已解耦，不引用）
 cases.json              # 历史产物：v1.x 测试夹具（新测试不再使用）

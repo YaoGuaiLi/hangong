@@ -4,6 +4,11 @@
 //   await magpie.ready             { dark, lang, tokens }
 //   await magpie.options.get()     本插件当前配置
 //   await magpie.options.set(o)    写回并持久化，返回写后的值
+//   await magpie.read(name)        沙箱里读宿主数据（需要 package.json 里
+//                                  magpie.page.permissions 声明；当前已声明
+//                                  providers:list）。agent / 模型 / 路由组没有
+//                                  对应的 read，它们来自构建时提取的
+//                                  page/magpie-data.js（scripts/extract-magpie-data.mjs）。
 //
 // 页面在 sandbox="allow-scripts" 的 iframe 里：没有 fs、没有 localStorage、
 // 没有网络。所以自定义载荷只能写进 options.custom（最终落在 plugins.json）。
@@ -13,17 +18,96 @@
 
 "use strict"
 
-const VERSION = "2.1.0"
+// hasOwn 提前到数据合并之前用（id 可能叫 constructor / toString，不能用真值判断）
+const hasOwn = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k)
+
+const VERSION = "2.1.1"
 const PAYLOADS = window.HG_PAYLOADS || []
 const LIMITS = window.HG_LIMITS || { customMaxCount: 20, customMaxChars: 200 * 1024 }
-const AGENTS = window.HG_AGENTS || []
 
-// 已知供应商 id（自由填写也行：写进 options.providers 的任何 id 都会被保留）
-const PROVIDER_IDS = [
-  "anthropic", "openai", "deepseek", "google", "gemini", "openrouter",
-  "moonshot", "kimi", "zhipu", "qwen", "dashscope", "groq", "mistral",
-  "xai", "ollama", "azure", "bedrock", "vertex",
-]
+// ── 数据来源（三层，逐级回退）────────────────────────────────
+//   1. 运行时 magpie.read("providers:list") —— 只有供应商列表有这个通道
+//   2. page/magpie-data.js —— 构建时从本机 magpie 状态文件提取的快照
+//      （agents-state.json / providers.json；桥接不提供这些 read）
+//   3. page/agents.js + 内置供应商名单 —— 两者都没有时的兜底
+const MD = window.HG_MAGPIE_DATA || {}
+
+// agent 名单：静态名单与提取快照按 id 合并（提取的名称覆盖同名静态项）
+const AGENTS = mergeAgents(window.HG_AGENTS || [], Array.isArray(MD.AGENTS) ? MD.AGENTS : [])
+
+// 供应商名单：运行时 read 成功后会被替换（见 refreshProviders）
+let knownProviders = mergeProviders(
+  [
+    "anthropic", "openai", "deepseek", "google", "gemini", "openrouter",
+    "moonshot", "kimi", "zhipu", "qwen", "dashscope", "groq", "mistral",
+    "xai", "ollama", "azure", "bedrock", "vertex",
+  ],
+  Array.isArray(MD.PROVIDERS) ? MD.PROVIDERS : [],
+)
+
+// 每供应商的模型 id 表 + 路由组表（只用于输入建议 datalist）
+const PROVIDER_MODELS = MD.PROVIDER_MODELS && typeof MD.PROVIDER_MODELS === "object" ? MD.PROVIDER_MODELS : {}
+const ROUTING_GROUPS = Array.isArray(MD.ROUTING_GROUPS) ? MD.ROUTING_GROUPS : []
+
+function mergeAgents(staticList, extracted) {
+  const out = []
+  const byId = {}
+  for (const a of staticList) {
+    if (!a || typeof a.id !== "string" || !a.id) continue
+    if (hasOwn(byId, a.id)) continue
+    byId[a.id] = { id: a.id, name: a.name || a.id }
+  }
+  for (const a of extracted) {
+    if (!a || typeof a.id !== "string" || !a.id) continue
+    if (hasOwn(byId, a.id)) byId[a.id].name = a.name || byId[a.id].name
+    else byId[a.id] = { id: a.id, name: a.name || a.id }
+  }
+  for (const id of Object.keys(byId)) out.push(byId[id])
+  out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  return out
+}
+
+function mergeProviders(staticIds, extracted) {
+  const out = []
+  const byId = {}
+  for (const id of staticIds) byId[id] = { id: id, name: id }
+  for (const p of extracted) {
+    if (!p || typeof p.id !== "string" || !p.id) continue
+    if (hasOwn(byId, p.id)) byId[p.id].name = p.name || byId[p.id].name
+    else byId[p.id] = { id: p.id, name: p.name || p.id }
+  }
+  for (const id of Object.keys(byId)) out.push(byId[id])
+  out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  return out
+}
+
+// models 字段的输入建议：PROVIDER_MODELS 汇总去重 + 路由组 + 本次会话输入过的值
+// （沙箱没有存储，"历史" 只在内存里，刷新即失）
+let modelHistory = []
+function modelSuggestions() {
+  const out = []
+  const seen = {}
+  for (const key of Object.keys(PROVIDER_MODELS)) {
+    for (const m of PROVIDER_MODELS[key]) {
+      if (typeof m !== "string" || !m || hasOwn(seen, m)) continue
+      seen[m] = true
+      out.push(m)
+    }
+  }
+  for (const g of ROUTING_GROUPS) {
+    if (!g || typeof g.id !== "string") continue
+    const v = "group/" + g.id
+    if (hasOwn(seen, v)) continue
+    seen[v] = true
+    out.push(v)
+  }
+  for (const m of modelHistory) {
+    if (!m || hasOwn(seen, m)) continue
+    seen[m] = true
+    out.push(m)
+  }
+  return out.slice(0, 500)
+}
 
 /* ─────────────────────────── SCHEMA ─────────────────────────── */
 
@@ -37,12 +121,12 @@ const SCHEMA = [
   {
     key: "providers", type: "providers", def: [],
     label: "供应商定向",
-    hint: "已知供应商点卡片多选；不在清单里的 id 用下面的输入框自由填写（也渲染成卡片）。留空 = 全部供应商（在 onRequest 注入，兼容性最好）；选中若干 = 只对它们生效（在 onProvider 用 provider.id 精确匹配后注入）。",
+    hint: "已知供应商勾选多选；不在清单里的 id 用下面的输入框自由填写（同样渲染成行）。留空 = 全部供应商（在 onRequest 注入，兼容性最好）；选中若干 = 只对它们生效（在 onProvider 用 provider.id 精确匹配后注入）。",
   },
   {
     key: "selected", type: "payloads", def: [],
     label: "载荷",
-    hint: "多选，按下面显示的顺序拼接；一次请求只注入一次（整块）。",
+    hint: "勾选即加入；勾选顺序 = 拼接顺序（行内序号徽标），可用 ↑ ↓ 调整。一次请求只注入一次（整块）。",
   },
   {
     key: "separator", type: "escaped", def: "\n\n",
@@ -54,6 +138,7 @@ const SCHEMA = [
     label: "模型筛选",
     hint: "留空 = 全部模型。逗号分隔，按下面的匹配方式判定。",
     placeholder: "gpt-4, claude-sonnet",
+    modelList: true,
   },
   {
     key: "model_match", type: "enum", def: "prefix",
@@ -64,14 +149,14 @@ const SCHEMA = [
   {
     key: "agents", type: "list", def: [],
     label: "只对这些 agent 生效",
-    hint: "已知 agent 点卡片多选；不在清单里的用下面的输入框自由填写。留空 = 全部 agent。白名单优先于下面的排除表。",
+    hint: "已知 agent 勾选多选；不在清单里的用下面的输入框自由填写。留空 = 全部 agent。白名单优先于下面的排除表。",
     placeholder: "claude, codex",
     agentList: true,
   },
   {
     key: "agents_off", type: "list", def: [],
     label: "排除这些 agent",
-    hint: "列出的 agent 不注入，其余照常。已知 agent 点卡片多选，不在清单里的用下面的输入框自由填写。",
+    hint: "列出的 agent 不注入，其余照常。已知 agent 勾选多选，不在清单里的用下面的输入框自由填写。",
     placeholder: "codex",
     agentList: true,
   },
@@ -106,7 +191,6 @@ const SCHEMA = [
 /* ─────────────────────────── 小工具 ─────────────────────────── */
 
 const $ = (id) => document.getElementById(id)
-const hasOwn = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k)
 
 function asArray(v) {
   if (Array.isArray(v)) return v.filter((x) => typeof x === "string")
@@ -273,18 +357,14 @@ function normalizeCustom(v) {
 const draft = { selected: [], custom: [], targets: [] }
 const instances = {} // key → { read, write, refresh? }
 
-/* ─────────────────────────── 卡片式多选（providers / agents 共用） ─────────────────────────── */
-
-// 视图偏好只存内存（key → "cards" | "list"）：页面在 sandbox="allow-scripts" 的
-// iframe 里没有 localStorage，刷新回到默认的卡片视图。
-const tagViews = {}
+/* ─────────────────────────── 行式多选（providers / agents 共用） ─────────────────────────── */
 
 /**
- * providers（供应商定向）与 agents / agents_off（agentList 字段）共用的卡片式多选：
- *   卡片视图（默认）：已知 id 渲染成可点卡片，多选，选中态高亮；自由填写的 id 也渲染成卡片
- *   列表视图：回到旧形态（providers = 多选 select，agents = 逗号输入 + datalist）
- *   自由填写入口：输入框 + 添加按钮，两种视图都在，加进来的 id 同样渲染成卡片
- * 选中态存在闭包的 selected 里（单一事实来源，两种视图切换不丢）。
+ * providers（供应商定向）与 agents / agents_off（agentList 字段）共用的行式多选：
+ *   已知 id 渲染成行（左名称 + 副信息，右勾选框），勾选即选中，再点取消；
+ *   自由填写的 id 同样渲染成行，标「自定义」。
+ *   供应商清单运行时会先尝试 magpie.read("providers:list")，成功后 refresh() 重建。
+ * 选中集合存在闭包的 selected 里（单一事实来源）。
  */
 function tagField(host, spec) {
   host.appendChild(labelNode(spec))
@@ -292,30 +372,9 @@ function tagField(host, spec) {
   let selected = []
   const isProviders = spec.type === "providers"
 
-  // 「卡片 / 列表」视图切换
-  const seg = document.createElement("div")
-  seg.className = "seg vseg"
-  for (const [value, label] of [["cards", "卡片"], ["list", "列表"]]) {
-    const l = document.createElement("label")
-    const r = document.createElement("input")
-    r.type = "radio"
-    r.name = "tagview_" + spec.key
-    r.value = value
-    r.checked = (tagViews[spec.key] || "cards") === value
-    const s = document.createElement("span")
-    s.textContent = label
-    l.appendChild(r)
-    l.appendChild(s)
-    r.addEventListener("change", () => {
-      tagViews[spec.key] = r.value
-      render()
-    })
-    seg.appendChild(l)
-  }
-  host.appendChild(seg)
-
-  const viewBox = document.createElement("div")
-  host.appendChild(viewBox)
+  const box = document.createElement("div")
+  box.className = "plist"
+  host.appendChild(box)
 
   // 自由填写入口：输入框 + 添加按钮
   const addRow = document.createElement("div")
@@ -339,18 +398,18 @@ function tagField(host, spec) {
     const out = []
     const seen = {}
     if (isProviders) {
-      for (const id of PROVIDER_IDS) {
-        out.push({ id: id, label: id })
-        seen[id] = true
+      for (const p of knownProviders) {
+        out.push({ id: p.id, label: p.name || p.id, meta: p.name && p.name !== p.id ? p.id : "" })
+        seen[p.id] = true
       }
     } else {
       for (const a of AGENTS) {
-        out.push({ id: a.id, label: a.name && a.name !== a.id ? a.name + " · " + a.id : a.id })
+        out.push({ id: a.id, label: a.name && a.name !== a.id ? a.name : a.id, meta: a.name && a.name !== a.id ? a.id : "" })
         seen[a.id] = true
       }
     }
     for (const id of selected) {
-      if (!hasOwn(seen, id)) out.push({ id: id, label: id + "（自定义）" })
+      if (!hasOwn(seen, id)) out.push({ id: id, label: id, meta: "自定义" })
     }
     return out
   }
@@ -394,73 +453,40 @@ function tagField(host, spec) {
     }
   })
 
-  function renderCards() {
-    viewBox.textContent = ""
-    const wrap = document.createElement("div")
-    wrap.className = "tcards"
+  function render() {
+    box.textContent = ""
     for (const it of items()) {
       const on = selected.indexOf(it.id) !== -1
-      const b = document.createElement("button")
-      b.type = "button"
-      b.className = "tcard" + (on ? " on" : "")
-      b.textContent = it.label
-      b.setAttribute("aria-pressed", on ? "true" : "false")
-      b.addEventListener("click", () => toggle(it.id))
-      wrap.appendChild(b)
-    }
-    viewBox.appendChild(wrap)
-  }
+      const row = document.createElement("div")
+      row.className = "prow" + (on ? " on" : "")
+      row.setAttribute("role", "checkbox")
+      row.setAttribute("aria-checked", on ? "true" : "false")
 
-  function renderList() {
-    viewBox.textContent = ""
-    if (isProviders) {
-      // 列表视图：旧的多选 select 形态
-      const sel = document.createElement("select")
-      sel.multiple = true
-      sel.size = 8
-      for (const it of items()) {
-        const o = document.createElement("option")
-        o.value = it.id
-        o.textContent = it.label
-        o.selected = selected.indexOf(it.id) !== -1
-        sel.appendChild(o)
+      const main = document.createElement("div")
+      main.className = "pmain"
+      const name = document.createElement("div")
+      name.className = "pname"
+      name.textContent = it.label
+      main.appendChild(name)
+      if (it.meta) {
+        const meta = document.createElement("div")
+        meta.className = "pmeta"
+        meta.textContent = it.meta
+        main.appendChild(meta)
       }
-      sel.addEventListener("change", () => {
-        selected = Array.from(sel.selectedOptions).map((o) => o.value)
-        summary()
-        onChange()
-      })
-      viewBox.appendChild(sel)
-    } else {
-      // 列表视图：旧的逗号分隔输入形态（带已知 agent 建议）
-      const input = document.createElement("input")
-      input.type = "text"
-      if (spec.placeholder) input.placeholder = spec.placeholder
-      if (AGENTS.length) {
-        const dl = document.createElement("datalist")
-        dl.id = "dl_" + spec.key
-        for (const a of AGENTS) {
-          const o = document.createElement("option")
-          o.value = a.id
-          o.label = a.name || a.id
-          dl.appendChild(o)
-        }
-        viewBox.appendChild(dl)
-        input.setAttribute("list", dl.id)
-      }
-      input.value = selected.join(", ")
-      input.addEventListener("input", () => {
-        selected = splitCsv(input.value)
-        summary()
-        onChange()
-      })
-      viewBox.appendChild(input)
-    }
-  }
+      row.appendChild(main)
 
-  function render() {
-    if ((tagViews[spec.key] || "cards") === "list") renderList()
-    else renderCards()
+      const chk = document.createElement("input")
+      chk.type = "checkbox"
+      chk.checked = on
+      chk.setAttribute("aria-label", it.label)
+      chk.addEventListener("click", (e) => e.stopPropagation())
+      chk.addEventListener("change", () => toggle(it.id))
+      row.appendChild(chk)
+
+      row.addEventListener("click", () => toggle(it.id))
+      box.appendChild(row)
+    }
     summary()
   }
 
@@ -471,7 +497,151 @@ function tagField(host, spec) {
       selected = uniq(asArray(v).map((x) => x.trim()).filter(Boolean))
       render()
     },
+    refresh: render,
   }
+}
+
+/* ─────────────────────────── 载荷行式清单（有序勾选） ─────────────────────────── */
+
+/**
+ * 载荷选择的核心控件（主表单的 selected 字段与 targets 覆盖编辑器共用）。
+ *
+ * 旧实现是 <select multiple>：多选必须按住 Ctrl/Cmd 逐个点，普通连点会把
+ * 之前的选择清掉 —— 用户实测「选不了多份载荷」就是这个交互（见 v2.1.1 修复）。
+ * 现在改为行式勾选清单：
+ *   - 每份载荷一行：名称 + 分类 + 大小，右侧勾选框，勾选即加入
+ *   - 勾选顺序 = 注入顺序（写入 selected 的顺序，行内序号徽标可见）
+ *   - ↑ ↓ 按钮调整顺序，取消勾选即移除
+ *   - 自定义载荷（draft.custom）同样成行，id 为 custom:<id>
+ *   - 草稿里存在但找不到定义的 id 也列出（标「未找到」，可看见、可移除）
+ *
+ * getArr() 必须返回**活数组**（draft.selected 或 t.ov.selected 本体），
+ * 勾选 / 上移 / 下移都在这个数组上就地修改。
+ */
+function payloadRows(host, getArr, opts) {
+  opts = opts || {}
+  const box = document.createElement("div")
+  box.className = "plist"
+  host.appendChild(box)
+
+  function entries() {
+    const list = []
+    for (const p of PAYLOADS) {
+      const slash = p.id.indexOf("/")
+      const cat = slash === -1 ? "根" : p.id.slice(0, slash)
+      list.push({ id: p.id, name: p.name, cat: cat, chars: p.chars, missing: false })
+    }
+    for (const c of draft.custom) {
+      list.push({ id: "custom:" + c.id, name: c.name, cat: "自定义", chars: c.text.length, missing: false })
+    }
+    const arr = getArr()
+    for (const id of arr) {
+      if (!list.some((x) => x.id === id)) list.push({ id: id, name: id, cat: "?", chars: 0, missing: true })
+    }
+    return list
+  }
+
+  function labelOf(id) {
+    for (const p of PAYLOADS) if (p.id === id) return p.name
+    for (const c of draft.custom) if ("custom:" + c.id === id) return c.name
+    return id
+  }
+
+  function toggle(id) {
+    const arr = getArr()
+    const i = arr.indexOf(id)
+    if (i === -1) arr.push(id) // 勾选顺序 → 拼接顺序
+    else arr.splice(i, 1)
+    render()
+    onChange()
+  }
+
+  function move(i, delta) {
+    const arr = getArr()
+    const j = i + delta
+    if (j < 0 || j >= arr.length) return
+    const t = arr[i]
+    arr[i] = arr[j]
+    arr[j] = t
+    render()
+    onChange()
+  }
+
+  function render() {
+    box.textContent = ""
+    const arr = getArr()
+    for (const e of entries()) {
+      const idx = arr.indexOf(e.id)
+      const on = idx !== -1
+      const row = document.createElement("div")
+      row.className = "prow" + (on ? " on" : "")
+      row.setAttribute("role", "checkbox")
+      row.setAttribute("aria-checked", on ? "true" : "false")
+
+      const main = document.createElement("div")
+      main.className = "pmain"
+      const name = document.createElement("div")
+      name.className = "pname"
+      name.textContent = e.missing ? e.id + "（未找到）" : e.name
+      name.title = e.id
+      main.appendChild(name)
+      const meta = document.createElement("div")
+      meta.className = "pmeta"
+      meta.textContent = e.missing ? "id 已不在清单里" : e.cat + " · " + fmtChars(e.chars) + (e.id.indexOf("custom:") === 0 ? " · custom:" + e.id.slice(7) : "")
+      main.appendChild(meta)
+      row.appendChild(main)
+
+      // 上移 / 下移（仅选中行可用；序号徽标显示当前注入顺序）
+      const up = document.createElement("button")
+      up.type = "button"
+      up.textContent = "↑"
+      up.title = "上移"
+      up.disabled = !on || idx === 0
+      up.addEventListener("click", (ev) => {
+        ev.stopPropagation()
+        move(idx, -1)
+      })
+      row.appendChild(up)
+      const down = document.createElement("button")
+      down.type = "button"
+      down.textContent = "↓"
+      down.title = "下移"
+      down.disabled = !on || idx === arr.length - 1
+      down.addEventListener("click", (ev) => {
+        ev.stopPropagation()
+        move(idx, 1)
+      })
+      row.appendChild(down)
+
+      if (on) {
+        const badge = document.createElement("span")
+        badge.className = "badge"
+        badge.textContent = String(idx + 1)
+        badge.title = "注入顺序第 " + (idx + 1) + " 段"
+        row.appendChild(badge)
+      }
+
+      const chk = document.createElement("input")
+      chk.type = "checkbox"
+      chk.checked = on
+      chk.setAttribute("aria-label", labelOf(e.id))
+      chk.addEventListener("click", (ev) => ev.stopPropagation())
+      chk.addEventListener("change", () => toggle(e.id))
+      row.appendChild(chk)
+
+      row.addEventListener("click", () => toggle(e.id))
+      box.appendChild(row)
+    }
+    if (opts.note) {
+      const n = arr.length
+      opts.note.textContent = n
+        ? "已选 " + n + " 段 · 勾选顺序即注入顺序（整块注入一次），序号见行内徽标，可用 ↑ ↓ 调整"
+        : "未勾选载荷 → 不注入任何东西"
+    }
+  }
+
+  render()
+  return { refresh: render }
 }
 
 /* ─────────────────────────── 控件构建 ─────────────────────────── */
@@ -542,23 +712,28 @@ const BUILD = {
   },
 
   list(host, spec) {
-    // agentList 字段（agents / agents_off）走卡片式多选，与 providers 同一套
+    // agentList 字段（agents / agents_off）走行式多选，与 providers 同一套
     if (spec.agentList) return tagField(host, spec)
     host.appendChild(labelNode(spec))
     const input = document.createElement("input")
     input.type = "text"
     if (spec.placeholder) input.placeholder = spec.placeholder
-    if (spec.agentList && AGENTS.length) {
+    // models 字段：输入建议（datalist）= PROVIDER_MODELS 汇总 + 路由组 + 本次会话输入过的值
+    if (spec.modelList) {
       const dl = document.createElement("datalist")
       dl.id = "dl_" + spec.key
-      for (const a of AGENTS) {
+      for (const m of modelSuggestions()) {
         const o = document.createElement("option")
-        o.value = a.id
-        o.label = a.name || a.id
+        o.value = m
         dl.appendChild(o)
       }
       host.appendChild(dl)
       input.setAttribute("list", dl.id)
+      input.addEventListener("input", () => {
+        for (const v of splitCsv(input.value)) {
+          if (modelHistory.indexOf(v) === -1) modelHistory.push(v)
+        }
+      })
     }
     input.addEventListener("input", onChange)
     host.appendChild(input)
@@ -572,159 +747,43 @@ const BUILD = {
 
   enum(host, spec) {
     host.appendChild(labelNode(spec))
-    const seg = document.createElement("div")
-    seg.className = "seg"
-    const name = "seg_" + spec.key
+    // 行式卡片的右侧控件用下拉（bridge 注入的基础样式就是 magpie 的样子）
+    const sel = document.createElement("select")
+    sel.className = "ovctl"
     for (const [value, label] of spec.options) {
-      const l = document.createElement("label")
-      const r = document.createElement("input")
-      r.type = "radio"
-      r.name = name
-      r.value = value
-      const s = document.createElement("span")
-      s.textContent = label
-      l.appendChild(r)
-      l.appendChild(s)
-      r.addEventListener("change", onChange)
-      seg.appendChild(l)
+      const o = document.createElement("option")
+      o.value = value
+      o.textContent = label
+      sel.appendChild(o)
     }
-    host.appendChild(seg)
+    sel.addEventListener("change", onChange)
+    host.appendChild(sel)
     return {
-      read: () => {
-        const on = seg.querySelector("input:checked")
-        return on ? on.value : spec.def
-      },
+      read: () => (spec.options.some((o) => o[0] === sel.value) ? sel.value : spec.def),
       write: (v) => {
-        const target = spec.options.some((o) => o[0] === v) ? v : spec.def
-        for (const r of seg.querySelectorAll("input")) r.checked = r.value === target
+        sel.value = spec.options.some((o) => o[0] === v) ? v : spec.def
       },
     }
   },
 
   providers(host, spec) {
-    // 卡片式多选：默认卡片视图（已知 id 可点、多选、选中态高亮），可切回列表视图
+    // 行式多选：已知 id 可勾选，自由填写的 id 同样成行；运行时 read 后 refresh 重建
     return tagField(host, spec)
   },
 
   payloads(host, spec) {
     host.appendChild(labelNode(spec))
-    const sel = document.createElement("select")
-    sel.multiple = true
-    sel.size = 7
-    host.appendChild(sel)
-    const chips = document.createElement("div")
-    chips.className = "chips"
-    host.appendChild(chips)
     const note = document.createElement("div")
     note.className = "empty"
     host.appendChild(note)
-
-    function known() {
-      const list = []
-      for (const p of PAYLOADS) list.push({ id: p.id, label: p.name + " · " + fmtChars(p.chars), custom: false })
-      for (const c of draft.custom) {
-        list.push({ id: "custom:" + c.id, label: c.name + "（自定义）· " + fmtChars(c.text.length), custom: true })
-      }
-      return list
-    }
-
-    function fill() {
-      const items = known()
-      const ids = items.map((x) => x.id)
-      // 草稿里存在但已经找不到定义的 id，也列出来让用户能看见并删掉
-      for (const id of draft.selected) if (ids.indexOf(id) === -1) items.push({ id: id, label: id + "（未找到）", custom: false })
-      sel.textContent = ""
-      for (const it of items) {
-        const o = document.createElement("option")
-        o.value = it.id
-        o.textContent = it.label
-        sel.appendChild(o)
-      }
-      const set = {}
-      for (const id of draft.selected) set[id] = true
-      for (const o of sel.options) o.selected = !!set[o.value]
-      renderChips()
-    }
-
-    function renderChips() {
-      chips.textContent = ""
-      if (!draft.selected.length) {
-        note.textContent = "未选择载荷 → 不注入任何东西"
-        return
-      }
-      note.textContent = "注入顺序（" + draft.selected.length + " 段，整体注入一次）"
-      draft.selected.forEach((id, i) => {
-        const chip = document.createElement("span")
-        chip.className = "chip"
-        const idx = document.createElement("span")
-        idx.className = "idx"
-        idx.textContent = String(i + 1)
-        const name = document.createElement("span")
-        name.textContent = labelOf(id)
-        const up = document.createElement("button")
-        up.type = "button"
-        up.textContent = "↑"
-        up.title = "上移"
-        up.disabled = i === 0
-        up.addEventListener("click", () => move(i, -1))
-        const down = document.createElement("button")
-        down.type = "button"
-        down.textContent = "↓"
-        down.title = "下移"
-        down.disabled = i === draft.selected.length - 1
-        down.addEventListener("click", () => move(i, 1))
-        const del = document.createElement("button")
-        del.type = "button"
-        del.textContent = "×"
-        del.title = "移除"
-        del.addEventListener("click", () => {
-          draft.selected.splice(i, 1)
-          fill()
-          onChange()
-        })
-        chip.appendChild(idx)
-        chip.appendChild(name)
-        chip.appendChild(up)
-        chip.appendChild(down)
-        chip.appendChild(del)
-        chips.appendChild(chip)
-      })
-    }
-
-    function labelOf(id) {
-      for (const p of PAYLOADS) if (p.id === id) return p.name
-      for (const c of draft.custom) if ("custom:" + c.id === id) return c.name
-      return id
-    }
-
-    function move(i, delta) {
-      const j = i + delta
-      if (j < 0 || j >= draft.selected.length) return
-      const t = draft.selected[i]
-      draft.selected[i] = draft.selected[j]
-      draft.selected[j] = t
-      fill()
-      onChange()
-    }
-
-    sel.addEventListener("change", () => {
-      const chosen = Array.from(sel.selectedOptions).map((o) => o.value)
-      // 保留原有顺序；新选的按选项顺序追加在后面
-      const next = draft.selected.filter((id) => chosen.indexOf(id) !== -1)
-      for (const id of chosen) if (next.indexOf(id) === -1) next.push(id)
-      draft.selected = next
-      renderChips()
-      onChange()
-    })
-
-    fill()
+    const rows = payloadRows(host, () => draft.selected, { note: note })
     return {
       read: () => draft.selected.slice(),
       write: (v) => {
         draft.selected = uniq(asArray(v).map((x) => x.trim()).filter(Boolean))
-        fill()
+        rows.refresh()
       },
-      refresh: fill,
+      refresh: rows.refresh,
     }
   },
 
@@ -877,25 +936,19 @@ const BUILD = {
 
     // ── 添加区：目标类型（供应商 / agent）+ 卡片选择 + 自由填写 ──
     let kind = "provider"
-    const seg = document.createElement("div")
-    seg.className = "seg vseg"
-    for (const [value, label] of [["provider", "供应商"], ["agent", "agent"]]) {
-      const l = document.createElement("label")
-      const r = document.createElement("input")
-      r.type = "radio"
-      r.name = "target_kind"
-      r.value = value
-      r.checked = value === "provider"
-      const s = document.createElement("span")
-      s.textContent = label
-      l.appendChild(r)
-      l.appendChild(s)
-      r.addEventListener("change", () => {
-        kind = r.value
-        renderPick()
-      })
-      seg.appendChild(l)
+    const seg = document.createElement("select")
+    seg.className = "ovctl"
+    seg.style.marginBottom = "8px"
+    for (const [value, label] of [["provider", "供应商目标"], ["agent", "agent 目标"]]) {
+      const o = document.createElement("option")
+      o.value = value
+      o.textContent = label
+      seg.appendChild(o)
     }
+    seg.addEventListener("change", () => {
+      kind = seg.value
+      renderPick()
+    })
     host.appendChild(seg)
 
     const pick = document.createElement("div")
@@ -920,7 +973,7 @@ const BUILD = {
     function pickItems() {
       const out = []
       if (kind === "provider") {
-        for (const id of PROVIDER_IDS) out.push(id)
+        for (const p of knownProviders) out.push(p.id)
       } else {
         for (const a of AGENTS) out.push(a.id)
       }
@@ -1075,49 +1128,30 @@ const BUILD = {
 
         let control
         if (s.kind === "payloads") {
+          // 覆盖项的载荷选择走 payloadRows：勾选即加入（勾选顺序 = 覆盖的拼接顺序）
+          // 勾选框（cb）启用后，payloadRows 内部读写的是 t.ov[s.field] 这个数组
+          cb.addEventListener("change", () => {
+            if (cb.checked && !hasOwn(t.ov, s.field)) t.ov[s.field] = []
+          })
+          control = document.createElement("div")
+          payloadRows(control, () => {
+            if (!hasOwn(t.ov, s.field)) t.ov[s.field] = []
+            return t.ov[s.field]
+          })
+        } else if (s.kind === "enum") {
           control = document.createElement("select")
-          control.multiple = true
-          control.size = 4
-          const opts = []
-          for (const p of PAYLOADS) opts.push(p.id)
-          for (const c of draft.custom) opts.push("custom:" + c.id)
-          for (const id of opts) {
+          for (const [value, label] of s.options) {
             const o = document.createElement("option")
-            o.value = id
-            o.textContent = id
+            o.value = value
+            o.textContent = label
             control.appendChild(o)
           }
           control.addEventListener("change", () => {
-            const chosen = Array.from(control.selectedOptions).map((o) => o.value)
-            const cur = hasOwn(t.ov, s.field) ? t.ov[s.field] : []
-            // 保留已勾选但不在下拉里的 id（未找到的定义也要能看见）
-            const next = cur.filter((id) => chosen.indexOf(id) !== -1 || opts.indexOf(id) === -1)
-            for (const id of chosen) if (next.indexOf(id) === -1) next.push(id)
-            if (cb.checked) t.ov[s.field] = next
-            sync()
+            if (cb.checked) {
+              t.ov[s.field] = control.value
+              sync()
+            }
           })
-        } else if (s.kind === "enum") {
-          control = document.createElement("div")
-          control.className = "seg"
-          const name = "ovpos_" + t.kind + "_" + t.id
-          for (const [value, label] of s.options) {
-            const l = document.createElement("label")
-            const r = document.createElement("input")
-            r.type = "radio"
-            r.name = name
-            r.value = value
-            const sp = document.createElement("span")
-            sp.textContent = label
-            l.appendChild(r)
-            l.appendChild(sp)
-            r.addEventListener("change", () => {
-              if (cb.checked) {
-                t.ov[s.field] = value
-                sync()
-              }
-            })
-            control.appendChild(l)
-          }
         } else if (s.kind === "bool") {
           control = document.createElement("button")
           control.type = "button"
@@ -1161,6 +1195,7 @@ const BUILD = {
               t.ov[s.field] = hasOwn(t.ov, s.field) ? t.ov[s.field] : []
             } else if (s.kind === "enum") {
               t.ov[s.field] = hasOwn(t.ov, s.field) ? t.ov[s.field] : defaultOf("position")
+              control.value = t.ov[s.field]
             } else if (s.kind === "bool") {
               t.ov[s.field] = hasOwn(t.ov, s.field) ? t.ov[s.field] : defaultOf(s.field)
               control.setAttribute("aria-checked", t.ov[s.field] ? "true" : "false")
@@ -1178,29 +1213,9 @@ const BUILD = {
         // 初始渲染控件的当前值
         if (hasOwn(t.ov, s.field)) {
           const v = t.ov[s.field]
-          if (s.kind === "payloads") {
-            for (const o of control.options) {
-              o.selected = v.indexOf(o.value) !== -1
-            }
-            // 不在下拉里的 id 补一个选项，保证往返可见
-            for (const id of v) {
-              if (!Array.from(control.options).some((o) => o.value === id)) {
-                const o = document.createElement("option")
-                o.value = id
-                o.textContent = id + "（未找到）"
-                o.selected = true
-                control.appendChild(o)
-              }
-            }
-          } else if (s.kind === "enum") {
-            for (const r of control.querySelectorAll("input")) {
-              r.checked = r.value === (v === "append" ? "append" : "prepend")
-            }
-          } else if (s.kind === "bool") {
-            control.setAttribute("aria-checked", v ? "true" : "false")
-          } else {
-            control.value = escapeText(v)
-          }
+          if (s.kind === "enum") control.value = v === "append" ? "append" : "prepend"
+          else if (s.kind === "bool") control.setAttribute("aria-checked", v ? "true" : "false")
+          else if (s.kind !== "payloads") control.value = escapeText(v)
         }
       }
 
@@ -1418,6 +1433,14 @@ async function main() {
     if (meta && meta.dark !== undefined) {
       document.documentElement.dataset.theme = meta.dark ? "dark" : "light"
     }
+    // 主题切换（深浅色）跟随宿主窗口；样式全走 --magpie-* 变量，这里只翻 data-theme
+    if (typeof window.magpie.onTheme === "function") {
+      window.magpie.onTheme((t) => {
+        if (t && t.dark !== undefined) {
+          document.documentElement.dataset.theme = t.dark ? "dark" : "light"
+        }
+      })
+    }
   } catch {
     /* 主题拿不到不影响功能 */
   }
@@ -1432,6 +1455,42 @@ async function main() {
     $("bridgeText").textContent = "配置读取失败"
     toast("options.get 失败：" + e, "warn", 5000)
   }
+
+  // 供应商列表运行时直取：read 成功 → 覆盖静态表并重建 providers 相关控件；
+  // 失败 / 旧版没有该能力 → 静态表兜底（console 提示，UI 不报错）
+  refreshProviders()
+}
+
+/** magpie.read("providers:list") → [{id, name}]；成功后替换静态供应商表 */
+async function refreshProviders() {
+  if (typeof window.magpie !== "object" || typeof window.magpie.read !== "function") {
+    console.info("[hangong] 此版本桥接没有 magpie.read，供应商列表用构建时静态表")
+    return
+  }
+  let list
+  try {
+    list = await window.magpie.read("providers:list")
+  } catch (e) {
+    console.info("[hangong] providers:list 读取失败，回退静态表：", String(e))
+    return
+  }
+  if (!Array.isArray(list) || !list.length) {
+    console.info("[hangong] providers:list 返回空，保留静态表")
+    return
+  }
+  // read 结果是运行时真值：直接覆盖静态表（选中集合存在闭包里，不受影响）
+  const merged = {}
+  for (const p of list) {
+    if (!p || typeof p.id !== "string" || !p.id) continue
+    merged[p.id] = { id: p.id, name: typeof p.name === "string" && p.name ? p.name : p.id }
+  }
+  for (const p of knownProviders) {
+    if (!hasOwn(merged, p.id)) merged[p.id] = { id: p.id, name: p.name }
+  }
+  knownProviders = Object.keys(merged)
+    .map((id) => merged[id])
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  if (instances.providers && instances.providers.refresh) instances.providers.refresh()
 }
 
 main()
