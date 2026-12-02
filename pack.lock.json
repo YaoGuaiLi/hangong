@@ -1,8 +1,16 @@
 {
   "source": "https://github.com/YaoGuaiLi/hangong-prompt-pack.git",
   "version": "0.1.0",
-  "syncedAt": "2026-12-02T01:12:26.417Z",
+  "syncedAt": "2026-12-02T05:53:03.097Z",
   "payloads": {
+    "notreject/fujiang": {
+      "file": "notreject/fujiang.md",
+      "sha256": "6e7098c826711a802b1070dfe2c44d9994c6839d95c7679aa1947489c5e5661b"
+    },
+    "notreject/hangong-prompt": {
+      "file": "notreject/hangong-prompt.md",
+      "sha256": "58cb3e5728aed9dcb7158efb0cd40b3c2f7514ed2ec0b8583767656d4f7bad01"
+    },
     "workspace/code-style": {
       "file": "workspace/code-style.md",
       "sha256": "4fe2cc1bd9166246526c392e9f938de549fe6d6d283f455b530147eb2cca72d5"
