@@ -84,6 +84,8 @@ jobs:
           echo "old=$VER" >> "$GITHUB_OUTPUT"
           echo "new=$NEW" >> "$GITHUB_OUTPUT"
 
+      # push main 先行；tag / release 用幂等写法，重跑或并发竞态（上次 run
+      # 只完成了 commit+tag，Release 步骤没跑）也不会 128 退出
       - name: Commit and tag
         id: commit
         if: steps.diff.outputs.changed == 'true'
@@ -91,18 +93,24 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "sync(pack): payload update → v${{ steps.bump.outputs.new }}"
-          git tag "v${{ steps.bump.outputs.new }}"
-          git push origin main "v${{ steps.bump.outputs.new }}"
+          git push origin HEAD:main
+          git tag "v${{ steps.bump.outputs.new }}" 2>/dev/null || echo "tag 已存在，跳过"
+          git push origin "v${{ steps.bump.outputs.new }}" 2>/dev/null || echo "tag 已推送，跳过"
 
-      # 用户侧 magpie 拉的是 release；没有 release 的 tag 有些安装路径不认
+      # 用户侧 magpie 拉的是 release；没有 release 的 tag 有些安装路径不认。
+      # release 已存在时跳过（幂等）。
       - name: Create GitHub Release
         if: steps.diff.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if gh release view "v${{ steps.bump.outputs.new }}" >/dev/null 2>&1; then
+            echo "release v${{ steps.bump.outputs.new }} 已存在，跳过"
+            exit 0
+          fi
           gh release create "v${{ steps.bump.outputs.new }}" \
             --title "v${{ steps.bump.outputs.new }} · pack sync" \
             --notes "自动同步 hangong-prompt-pack 载荷（${{ github.event_name }} 触发）。
 
-          - 上游 pack: ${{ vars.PACK_URL || 'https://github.com/YaoGuaiLi/hangong-prompt-pack' }}
-          - 变更内容见 commit ${{ github.sha }}"
+          - 上游 pack: https://github.com/YaoGuaiLi/hangong-prompt-pack
+          - 触发来源 run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
