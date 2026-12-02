@@ -37,32 +37,48 @@
 //   {"override": false}           请求里已有系统提示词时不注入
 //   {"position": "append"}        追加到已有系统提示词之后（默认 prepend）
 //   {"cache": true}               给 anthropic 的注入块挂 cache_control 断点（默认关）
-//   {"targets": {                 按目标覆盖（供应商 / agent 级）
+//   {"targets": {                 按目标覆盖（供应商 / agent / 模型前缀三级目标）
 //     "provider:anthropic": { "position": "append", "cache": true },
-//     "agent:claude": { "selected": ["workspace/team-conventions"], "separator": "\n\n" }
+//     "agent:claude": { "selected": ["workspace/team-conventions"], "separator": "\n\n" },
+//     "model:gpt-4": { "enabled": false },
+//     "model:group/never-stuck": { "position": "append" }   // 路由组 = model 前缀目标
 //   }}
 //
 // ── options.targets：按目标覆盖 ────────────────────────────────────────────
-// 键为 "provider:<id>" 或 "agent:<id>"，值是覆盖项，可覆盖字段固定五个：
-//   selected / position / override / cache / separator
+// 键为 "provider:<id>" / "agent:<id>" / "model:<prefix>" 三种，值是覆盖项，
+// 可覆盖字段固定六个：
+//   enabled / selected / position / override / cache / separator
 // 合并顺序（从粗到细，逐层覆盖）：
-//   全局 options ← agent target ← provider target
-// provider 最具体，最后应用 —— agent 与 provider 同时命中时 provider 赢。
+//   全局 options ← agent target ← model target ← provider target
+// 越具体越后应用 —— model 覆盖 agent，provider 覆盖前面所有层。
 //
 // 规则：
+//   · enabled 是 targets 里唯一能动的「闸门」字段：{"enabled": false} = 该目标
+//     不注入；任何一层显式 false 且没有被更具体层的 enabled 覆盖 → 整条跳过；
+//     默认（无该字段）= 继承上一层。最具体层的显式布尔（无论真假）总是赢。
+//     注意这意味着 agent/model/provider 层的 enabled:true 也能救活全局的
+//     {"enabled": false}（按层覆盖，越具体越后赢）。
 //   · position 只有 "prepend"（默认）和 "append" 两个合法值，不存在第三个值；
 //     传别的值按未设置处理（落到下一层的值，各层都未设置则默认 prepend）。
 //   · agent 身份在 onRequest 就能判（ctx.agent + ctx.caller.agent，两个都看），
 //     agent 覆盖在 makePlan 里直接并进「基准」。
+//   · model 目标按「请求模型前缀」匹配：取 ctx.model（fallback body.model），
+//     与 "model:<prefix>" 做前缀比较（两侧都转小写）；多个前缀同时命中时取
+//     最长的那个（最具体）。模型身份同样在 onRequest 就能判，model 覆盖与
+//     agent 覆盖一样在 makePlan 里并进「基准」。
+//     路由组卡片存 "model:group/<id>" —— magpie 里路由组就是以
+//     group/<id> 作为模型 id 请求的，前缀匹配天然覆盖。
+//     model 目标**不**改变注入模式：mode 仍是 providers 非空或存在 provider:*
+//     target 时走 onProvider，否则走 onRequest。
 //   · provider 身份只有 onProvider（路由之后）才知道，provider 覆盖必须等路由。
 //     所以 targets 里存在任何 provider:* 键时，注入强制走 provider 模式
 //     （见 makePlan 的 mode 判断），即使全局 providers 为空。
 //     副作用：一旦设了 provider target，全部注入都发生在 onProvider 阶段
 //     （providers 为空也不再回到 onRequest）。
-//   · targets 只覆盖上面五个字段，不过滤：enabled / agents / models / providers
-//     等闸门始终按全局 options 判定。
+//   · targets 只覆盖上面六个字段：agents / models / providers 等列表闸门
+//     始终按全局 options 判定。
 //
-// 过滤器顺序固定：enabled → agent → model → provider。
+// 过滤器顺序固定：enabled（含层叠覆盖）→ agent → model → provider。
 
 import { PAYLOADS, LIMITS, MARKER } from "./hangong-payloads.js"
 
@@ -153,19 +169,22 @@ function resolveTexts(selected, custom) {
 
 /* ────────────────────────────── 按目标覆盖（options.targets） ────────────────────────────── */
 
-// targets 可覆盖的字段，固定这五个；其它字段一律不认
-const TARGET_FIELDS = ["selected", "position", "override", "cache", "separator"]
-const TARGET_KINDS = ["provider", "agent"]
+// targets 可覆盖的字段，固定这六个；其它字段一律不认
+const TARGET_FIELDS = ["enabled", "selected", "position", "override", "cache", "separator"]
+const TARGET_KINDS = ["provider", "agent", "model"]
 
 /**
- * 归一化 options.targets → { agent: {id: 覆盖项}, provider: {id: 覆盖项} }。
- * 键必须是 "provider:<id>" / "agent:<id>"，id 去空白、转小写（与 providerMatches
- * 的归一方式一致）。覆盖项里只保留五个合法字段里类型正确的值：
- *   selected 非空字符串数组；position 只认 "prepend"/"append"；override/cache 只认
- *   布尔；separator 只认字符串。其余（含非法 position 值）按未设置丢弃。
+ * 归一化 options.targets → { agent: {id: 覆盖项}, provider: {id: 覆盖项}, model: {前缀: 覆盖项} }。
+ * 键必须是 "provider:<id>" / "agent:<id>" / "model:<prefix>"，id 与前缀去空白、
+ * 转小写（与 providerMatches 的归一方式一致；model 前缀同样转小写，匹配时请求
+ * 模型也转小写，即前缀匹配不区分大小写）。覆盖项里只保留六个合法字段里类型
+ * 正确的值：
+ *   enabled 只认布尔；selected 非空字符串数组；position 只认 "prepend"/"append"；
+ *   override/cache 只认布尔；separator 只认字符串。其余（含非法 position 值）
+ *   按未设置丢弃。
  */
 function normalizeTargets(raw) {
-  const out = { agent: {}, provider: {} }
+  const out = { agent: {}, provider: {}, model: {} }
   if (!raw || typeof raw !== "object") return out
   const keys = Object.keys(raw)
   for (let i = 0; i < keys.length; i++) {
@@ -189,7 +208,7 @@ function normalizeTargets(raw) {
       } else if (field === "position") {
         // position 只有 prepend / append 两个值，不存在第三个；传别的按未设置处理
         if (v === "prepend" || v === "append") ov.position = v
-      } else if (field === "override" || field === "cache") {
+      } else if (field === "override" || field === "cache" || field === "enabled") {
         if (typeof v === "boolean") ov[field] = v
       } else if (field === "separator") {
         if (typeof v === "string") ov.separator = v
@@ -212,6 +231,7 @@ function agentIds(ctx) {
 /**
  * 把全局 options 解析成「基准字段」。position 的归一规则：只有 "append" 表示放
  * 后面，其余一切（undefined / 非法值）都按未设置处理 → 默认 prepend。
+ * enabled 是层叠闸门的第一层：全局默认 true，agent/model/provider 层可逐层覆盖。
  */
 function baseFields(o) {
   return {
@@ -221,12 +241,13 @@ function baseFields(o) {
     override: o.override !== false,
     prepend: o.position !== "append",
     cache: o.cache === true,
+    enabled: o.enabled !== false,
   }
 }
 
 /**
  * 把一层目标覆盖并进基准：只覆盖覆盖项里实际出现的字段（合并顺序
- * 全局 ← agent ← provider，越靠后的层越具体、越后应用）。
+ * 全局 ← agent ← model ← provider，越靠后的层越具体、越后应用）。
  */
 function mergeFields(f, ov) {
   const out = {
@@ -236,14 +257,53 @@ function mergeFields(f, ov) {
     override: f.override,
     prepend: f.prepend,
     cache: f.cache,
+    enabled: f.enabled,
   }
   if (ov.selected) out.selected = ov.selected.slice()
   if (hasOwn(ov, "separator")) out.separator = ov.separator
   if (hasOwn(ov, "override")) out.override = ov.override
   if (hasOwn(ov, "cache")) out.cache = ov.cache
+  if (hasOwn(ov, "enabled")) out.enabled = ov.enabled
   if (ov.position === "append") out.prepend = false
   else if (ov.position === "prepend") out.prepend = true
   return out
+}
+
+/** 这次请求的模型 id：ctx.model 优先，body.model 兜底（与 model 过滤同源） */
+function requestModel(body, ctx) {
+  let m = ctx && typeof ctx.model === "string" ? ctx.model : ""
+  if (!m && body && typeof body.model === "string") m = body.model
+  return m
+}
+
+/**
+ * model 目标（"model:<prefix>"）按请求模型前缀匹配；两侧都转小写。
+ * 多个前缀同时命中时取最长的那个（最具体，与「越具体越后赢」一致）。
+ */
+function matchModelTarget(modelTargets, model) {
+  if (!model) return null
+  const m = model.toLowerCase()
+  const prefixes = Object.keys(modelTargets)
+  let best = null
+  let bestLen = -1
+  for (let i = 0; i < prefixes.length; i++) {
+    const prefix = prefixes[i]
+    if (m.indexOf(prefix) !== 0) continue
+    if (prefix.length > bestLen) {
+      best = modelTargets[prefix]
+      bestLen = prefix.length
+    }
+  }
+  return best
+}
+
+/** provider 层是否有 enabled:true 的目标（能把前面层的 false 救活，路由后才能判） */
+function providerCanEnable(providerTargets) {
+  const ids = Object.keys(providerTargets)
+  for (let i = 0; i < ids.length; i++) {
+    if (providerTargets[ids[i]].enabled === true) return true
+  }
+  return false
 }
 
 /** 按字段拼整块；selected 解析不出正文时返回 null */
@@ -271,14 +331,11 @@ function providerTargetHasPayloads(providerTargets) {
  *      { skip: false, mode: "request"|"provider", providers, fields, providerTargets,
  *        block, override, prepend, cache, protocol }
  *
- * fields / providerTargets 是给 onProvider 用的：fields 是已并入 agent 覆盖的
- * 「基准」（provider 覆盖只有路由后才知道，留到 onProvider 再并）。
+ * fields / providerTargets 是给 onProvider 用的：fields 是已并入 agent / model
+ * 覆盖的「基准」（provider 覆盖只有路由后才知道，留到 onProvider 再并）。
  */
 function makePlan(body, ctx) {
   const o = optionsOf(ctx)
-
-  // 1) 总闸
-  if (o.enabled === false) return { skip: true, reason: "disabled" }
 
   const protocol = ctx && typeof ctx.protocol === "string" ? ctx.protocol : ""
 
@@ -302,8 +359,7 @@ function makePlan(body, ctx) {
   // 3) model 过滤（onRequest 阶段 ctx.model 已经有了）
   const models = strList(o.models)
   if (models.length) {
-    let model = ctx && typeof ctx.model === "string" ? ctx.model : ""
-    if (!model && body && typeof body.model === "string") model = body.model
+    const model = requestModel(body, ctx)
     const exact = o.model_match === "exact"
     let hit = false
     for (let i = 0; i < models.length; i++) {
@@ -316,8 +372,9 @@ function makePlan(body, ctx) {
   }
 
   // 4) 载荷：selected 有序拼接，marker 作为首行。
-  //    targets 里 agent 覆盖先并进基准（agent 身份这里就能判）；
-  //    provider 覆盖留给 onProvider（见 6）。
+  //    targets 的 agent / model 覆盖在 makePlan 里并进「基准」（两层身份
+  //    onRequest 就能判）；provider 覆盖留给 onProvider（见 6）。
+  //    合并顺序：全局 ← agent ← model（← provider，路由后）。
   const targets = normalizeTargets(o.targets)
   let fields = baseFields(o)
   const ids = agentIds(ctx)
@@ -328,6 +385,17 @@ function makePlan(body, ctx) {
       break // 第一个命中的 agent 身份为准（ctx.agent 优先于 ctx.caller.agent）
     }
   }
+  const modelOv = matchModelTarget(targets.model, requestModel(body, ctx))
+  if (modelOv) fields = mergeFields(fields, modelOv)
+
+  // 1) 总闸（层叠版）：全局 enabled ← agent ← model 三层合并后的结果。
+  //    唯一的例外：前面层算出 false，但某个 provider target 显式 enabled:true ——
+  //    路由后该 provider 仍要注入，所以这里不能直接短路，把最后一层留给
+  //    effectivePlan（provider 层只能 providerCanEnable 到的范围内救活）。
+  if (fields.enabled === false && !providerCanEnable(targets.provider)) {
+    return { skip: true, reason: "disabled" }
+  }
+
   const block = blockOf(fields)
   if (!block && !providerTargetHasPayloads(targets.provider)) {
     return { skip: true, reason: "no-payload" }
@@ -338,6 +406,8 @@ function makePlan(body, ctx) {
   //    必须等路由后拿到 ctx.provider.id 才能判，这条优先于「空 = 全部供应商走
   //    onRequest」的默认路径。副作用：设了 provider target 后，即使 providers
   //    为空，全部注入也都发生在 onProvider。
+  //    注意：model 目标不参与这个判定（模型身份 onRequest 就能判，不需要强制
+  //    provider 模式）。
   const providers = []
   const raw = strList(o.providers)
   for (let i = 0; i < raw.length; i++) {
@@ -350,8 +420,8 @@ function makePlan(body, ctx) {
     skip: false,
     mode: providers.length || hasProviderTargets ? "provider" : "request",
     providers: providers,
-    // 基准（含 agent 覆盖）与 provider 覆盖表：onProvider 命中 provider target
-    // 时用它们重算 block / override / prepend / cache
+    // 基准（含 agent / model 覆盖）与 provider 覆盖表：onProvider 命中 provider
+    // target 时用它们重算 block / override / prepend / cache / enabled
     fields: fields,
     providerTargets: targets.provider,
     block: block,
@@ -400,16 +470,26 @@ function providerMatches(providers, ctx) {
 }
 
 /**
- * provider target 命中时把覆盖并进计划：全局 ← agent ← provider 的最后一层，
- * provider 最具体、最后应用（agent+provider 同时命中时 provider 赢）。
+ * provider target 命中时把覆盖并进计划：全局 ← agent ← model ← provider 的
+ * 最后一层，provider 最具体、最后应用（agent+provider 同时命中时 provider 赢）。
  * selected / separator 被覆盖时整块要重拼；拼不出来（覆盖成了解析不到正文的
  * selected）就不注入。
+ *
+ * enabled 的最后一层也在这里判：provider 层显式 enabled:false → 该 provider
+ * 不注入；显式 enabled:true → 救活前面层（agent / model / 全局）的 false。
+ * makePlan 对「前面层 false 且有 provider 能救活」的请求不会短路，所以这里
+ * 即使没有命中任何 provider target，也要把 fields.enabled === false 兜住
+ * （不能注入）。
  */
 function effectivePlan(plan, ctx) {
   const prov = ctx && ctx.provider
   const id = prov && typeof prov.id === "string" ? prov.id.trim().toLowerCase() : ""
-  if (!id || !hasOwn(plan.providerTargets, id)) return plan
-  const fields = mergeFields(plan.fields, plan.providerTargets[id])
+  const ov = id && hasOwn(plan.providerTargets, id) ? plan.providerTargets[id] : null
+  let enabled = plan.fields && plan.fields.enabled !== false
+  if (ov && hasOwn(ov, "enabled")) enabled = ov.enabled
+  if (!enabled) return { ...plan, block: null }
+  if (!ov) return plan
+  const fields = mergeFields(plan.fields, ov)
   const block = blockOf(fields)
   if (!block) return { ...plan, block: null }
   return { ...plan, block: block, override: fields.override, prepend: fields.prepend, cache: fields.cache }

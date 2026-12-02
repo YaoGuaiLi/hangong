@@ -803,6 +803,188 @@ t("provider id 大小写归一后命中 target", () => {
   assert.ok(sysText(attempts[0]).indexOf("ORIG") === 0)
 })
 
+/* ────────────────────────── 9b. targets v2.2：enabled 层叠 + model 目标 ────────────────────────── */
+
+console.log("\n[targets v2.2：enabled 层叠（全局←agent←model←provider）+ model:<prefix> 目标]")
+
+t("全局 enabled:false + agent target enabled:true → 该 agent 恢复注入", () => {
+  const opts = { enabled: false, selected: SEL, targets: { "agent:claude": { enabled: true } } }
+  const { afterRequest } = flow({ model: "x" }, opts, "anthropic")
+  assert.ok(sysText(afterRequest).indexOf(MARKER) === 0, "agent:claude 的 enabled:true 应救活全局总闸")
+  const other = flow({ model: "x" }, opts, "anthropic", { agent: "codex", caller: { agent: "codex", name: "cli", via: "cli" } })
+  assert.equal(other.afterRequest.system, undefined, "未命中的 agent 仍被全局 enabled:false 拦住")
+})
+
+t("agent 层 enabled:false → 该 agent 不注入，其余 agent 照常", () => {
+  const opts = { selected: SEL, targets: { "agent:codex": { enabled: false } } }
+  assert.equal(request({ model: "x" }, opts, { agent: "codex", caller: { agent: "codex" } }).body.system, undefined)
+  assert.ok(sysText(request({ model: "x" }, opts).body).indexOf(MARKER) === 0)
+})
+
+t("agent 层 enabled:false、provider 层 enabled:true → 命中的 provider 恢复注入", () => {
+  const opts = {
+    selected: SEL,
+    targets: { "agent:claude": { enabled: false }, "provider:anthropic": { enabled: true } },
+  }
+  const { afterRequest, attempts } = flow({ system: "ORIG", model: "x" }, opts, ["anthropic", "deepseek"])
+  assert.equal(afterRequest.system, "ORIG", "provider target 存在 → 走 onProvider")
+  assert.ok(sysText(attempts[0]).indexOf(MARKER) === 0, "provider:anthropic 的 enabled:true 应覆盖 agent 层的 false")
+  assert.equal(attempts[1].system, "ORIG", "deepseek 没有 provider 覆盖 → 维持 agent 层的 false，不注入")
+})
+
+t("provider 层 enabled:false → 只有命中该 target 的 provider 不注入", () => {
+  const opts = { selected: SEL, targets: { "provider:anthropic": { enabled: false } } }
+  const { attempts } = flow({ system: "ORIG", model: "x" }, opts, ["anthropic", "deepseek"])
+  assert.equal(attempts[0].system, "ORIG", "命中 target 的 provider 被 enabled:false 关掉")
+  assert.ok(sysText(attempts[1]).indexOf(MARKER) === 0, "未命中的 provider 走全局（注入）")
+})
+
+t("全局关 + provider target enabled:true + 自带 selected → 只有该 provider 注入", () => {
+  const opts = { enabled: false, targets: { "provider:openai": { enabled: true, selected: SEL } } }
+  const { attempts } = flow({ model: "x" }, opts, ["openai", "deepseek"])
+  assert.ok(sysText(attempts[0]).indexOf(MARKER) === 0, "openai 命中 target：恢复注入并自带载荷")
+  assert.equal(attempts[1].system, undefined, "deepseek 没有 provider 覆盖 → 全局关 + 无载荷，不注入")
+})
+
+t("agent 关 / model 开：model 更具体 → 恢复注入", () => {
+  const opts = {
+    selected: SEL,
+    targets: { "agent:claude": { enabled: false }, "model:gpt": { enabled: true } },
+  }
+  const r = request({ model: "gpt-4o" }, opts)
+  assert.ok(sysText(r.body).indexOf(MARKER) === 0, "model 层的 enabled:true 应覆盖 agent 层的 false")
+  const r2 = request({ model: "claude-3" }, opts)
+  assert.equal(r2.body.system, undefined, "model 不命中 → 维持 agent 层的 false，不注入")
+})
+
+t("model 层 enabled:false（request 模式）→ 不注入", () => {
+  const opts = { selected: SEL, targets: { "model:gpt": { enabled: false } } }
+  assert.equal(request({ model: "gpt-4o" }, opts).body.system, undefined)
+  assert.ok(sysText(request({ model: "claude-3" }, opts).body).indexOf(MARKER) === 0, "不命中前缀的模型照常注入")
+})
+
+t("enabled 非布尔值被忽略（继承上一层）", () => {
+  const opts = { selected: SEL, targets: { "model:gpt": { enabled: "no", position: "append" } } }
+  const { afterRequest } = flow({ system: "ORIG", model: "gpt-4o" }, opts, "anthropic")
+  const sys = sysText(afterRequest)
+  assert.ok(sys.indexOf(MARKER) > 0, "非布尔 enabled 丢弃 → 继承全局（开），仍然注入")
+  assert.ok(sys.indexOf("ORIG") === 0, "同一条 target 的其它字段（append）仍生效")
+})
+
+t("model 目标前缀命中：position 覆盖生效", () => {
+  const opts = { selected: SEL, targets: { "model:gpt": { position: "append" } } }
+  const { afterRequest } = flow({ system: "ORIG", model: "gpt-4o" }, opts, "anthropic")
+  const sys = sysText(afterRequest)
+  assert.ok(sys.indexOf("ORIG") === 0 && sys.indexOf(MARKER) > 0, "model:gpt 命中 gpt-4o，append 应生效")
+})
+
+t("model 目标前缀不命中 → 走全局", () => {
+  const opts = { selected: SEL, targets: { "model:gpt": { position: "append" } } }
+  const { afterRequest } = flow({ system: "ORIG", model: "claude-3" }, opts, "anthropic")
+  assert.ok(sysText(afterRequest).indexOf(MARKER) === 0, "claude-3 不命中 → 全局 prepend")
+})
+
+t("多个前缀同时命中 → 取最长的（最具体）", () => {
+  const opts = {
+    selected: SEL,
+    targets: {
+      "model:gpt": { selected: ["workspace/team-conventions"] },
+      "model:gpt-4": { selected: ["workspace/code-style"] },
+    },
+  }
+  const sys = sysText(request({ model: "gpt-4o" }, opts).body)
+  assert.ok(sys.indexOf("代码风格约定") !== -1, "更长前缀 model:gpt-4 应赢")
+  const sys2 = sysText(request({ model: "gpt-5" }, opts).body)
+  assert.ok(sys2.indexOf("团队协作约定") !== -1, "只命中 model:gpt → 用短前缀的覆盖")
+})
+
+t("model 前缀匹配不区分大小写", () => {
+  const opts = { selected: SEL, targets: { "model:GPT": { position: "append" } } }
+  const { afterRequest } = flow({ system: "ORIG", model: "GPT-4o" }, opts, "anthropic")
+  assert.ok(sysText(afterRequest).indexOf("ORIG") === 0, "大小写不同的前缀同样命中")
+})
+
+t("ctx.model 优先于 body.model（model 目标判定）", () => {
+  const opts = { selected: SEL, targets: { "model:gpt": { position: "append" } } }
+  const r = request({ system: "ORIG", model: "claude-3" }, opts, { model: "gpt-4o" })
+  assert.ok(sysText(r.body).indexOf("ORIG") === 0, "ctx.model=gpt-4o 应优先于 body.model=claude-3")
+})
+
+t("body.model 兜底（ctx.model 为空时 model 目标仍能判）", () => {
+  const opts = { selected: SEL, targets: { "model:gpt": { position: "append" } } }
+  const r = request({ system: "ORIG", model: "gpt-4o" }, opts, { model: "" })
+  assert.ok(sysText(r.body).indexOf("ORIG") === 0, "ctx.model 为空 → 用 body.model 命中前缀")
+})
+
+t("路由组目标 model:group/<id> 匹配（ctx.model = group/<id>）", () => {
+  const opts = { selected: SEL, targets: { "model:group/never-stuck": { position: "append" } } }
+  const { afterRequest } = flow({ system: "ORIG", model: "group/never-stuck" }, opts, "anthropic")
+  const sys = sysText(afterRequest)
+  assert.ok(sys.indexOf("ORIG") === 0 && sys.indexOf(MARKER) > 0, "路由组卡片存的 model:group/<id> 应命中")
+})
+
+t("model 目标不强制 provider 模式 → 仍在 onRequest 注入", () => {
+  const opts = { selected: SEL, targets: { "model:gpt-4": { position: "append" } } }
+  const { afterRequest, attempts } = flow({ system: "ORIG", model: "gpt-4o" }, opts, "anthropic")
+  assert.ok(sysText(afterRequest).indexOf("ORIG") === 0, "只有 model target → onRequest 就该注入")
+  assert.equal(countMarker(JSON.stringify(attempts[0])), 1, "onProvider 不重复注入")
+})
+
+t("model 目标与 agent 目标并存：model 层后应用（覆盖 agent 的 position）", () => {
+  const opts = {
+    selected: SEL,
+    targets: { "agent:claude": { position: "append" }, "model:gpt": { position: "prepend" } },
+  }
+  const { afterRequest } = flow({ system: "ORIG", model: "gpt-4o" }, opts, "anthropic")
+  assert.ok(sysText(afterRequest).indexOf(MARKER) === 0, "model 层在 agent 之后应用 → prepend 覆盖 agent 的 append")
+})
+
+t("model 目标覆盖 selected", () => {
+  const opts = {
+    selected: ["workspace/team-conventions"],
+    targets: { "model:deepseek": { selected: ["workspace/code-style"], separator: "\n@@\n" } },
+  }
+  const sys = sysText(request({ model: "deepseek/deepseek-chat" }, opts).body)
+  assert.ok(sys.indexOf("代码风格约定") !== -1, "model 目标的 selected 应覆盖全局")
+  assert.equal(sys.indexOf("团队协作约定"), -1)
+})
+
+t("provider 模式下 model 覆盖同样并入基准（全局 ← agent ← model ← provider）", () => {
+  const opts = {
+    selected: SEL,
+    targets: { "model:gpt": { position: "append" }, "provider:openai": { cache: true } },
+  }
+  const { attempts } = flow({ system: "ORIG", model: "gpt-4o" }, opts, "openai")
+  const sys = sysText(attempts[0])
+  assert.ok(sys.indexOf("ORIG") === 0, "model 层的 append 在 provider 模式下依然生效")
+  assert.equal(countMarker(JSON.stringify(attempts[0])), 1)
+})
+
+t("model 目标与全局 providers 白名单共存", () => {
+  const opts = { providers: ["anthropic"], selected: SEL, targets: { "model:gpt": { position: "append" } } }
+  const { attempts } = flow({ system: "ORIG", model: "gpt-4o" }, opts, ["anthropic", "openai"])
+  assert.ok(sysText(attempts[0]).indexOf("ORIG") === 0, "白名单命中 + model 覆盖生效")
+  assert.equal(attempts[1].system, "ORIG", "不在白名单的 provider 不注入")
+})
+
+t("未知 target 键（既不是 provider/agent 也不是 model）被忽略", () => {
+  const opts = { selected: SEL, targets: { "foo:gpt": { position: "append" }, "model:": { position: "append" } } }
+  const { afterRequest } = flow({ system: "ORIG", model: "gpt-4o" }, opts, "anthropic")
+  assert.ok(sysText(afterRequest).indexOf(MARKER) === 0, "未知键丢弃 → 走全局 prepend")
+})
+
+t("model 目标的畸形输入不抛异常、按未设置处理", () => {
+  const bad = [
+    { selected: SEL, targets: { "model:gpt": "nope" } },
+    { selected: SEL, targets: { "model:gpt": { selected: 42, enabled: "yes" } } },
+  ]
+  for (const o of bad) {
+    const { attempts } = flow({ model: "gpt-4o" }, o, "anthropic")
+    assert.doesNotThrow(() => flow({ model: "gpt-4o" }, o, "anthropic"))
+    assert.ok(sysText(attempts[0]).indexOf(MARKER) === 0, "畸形覆盖整条丢弃 → 回到全局（注入，prepend）")
+  }
+})
+
 /* ────────────────────────── 10. 构建产物一致性 ────────────────────────── */
 
 console.log("\n[构建产物一致性]")
