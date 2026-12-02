@@ -163,7 +163,7 @@ export function buildMiddleware(payloads) {
   return out.join("\n")
 }
 
-export function buildPage(payloads) {
+export function buildPage(payloads, pack) {
   const out = []
   out.push("// 由 scripts/build-payloads.mjs 生成 —— 不要手改。")
   out.push("// 控制台页面用的轻量载荷清单：只有 id / name / 字数，不含正文。")
@@ -175,6 +175,18 @@ export function buildPage(payloads) {
   out.push(`  customMaxCount: ${LIMITS.customMaxCount},`)
   out.push(`  customMaxChars: ${LIMITS.customMaxChars},`)
   out.push("}")
+  out.push("")
+  // pack.lock.json 的元数据：设置页信息区展示「载荷包来源 / 版本 / 同步时间」。
+  // 没有 lock（本地纯手写载荷）时是 null，页面会显示「未携带 pack 元数据」。
+  const packMeta = pack
+    ? {
+        source: String(pack.source || ""),
+        version: String(pack.version || ""),
+        syncedAt: String(pack.syncedAt || ""),
+        count: payloads.length,
+      }
+    : null
+  out.push(`window.HG_PACK = ${JSON.stringify(packMeta)}`)
   out.push("")
   out.push("window.HG_PAYLOADS = [")
   for (const p of payloads) {
@@ -188,7 +200,13 @@ export function buildPage(payloads) {
 function main() {
   const payloads = loadAllFrom(payloadDir, "payloads")
   const middlewareOut = buildMiddleware(payloads)
-  const pageOut = buildPage(payloads)
+  let pack = null
+  try {
+    pack = JSON.parse(readFileSync(join(root, "pack.lock.json"), "utf8"))
+  } catch {
+    pack = null // 没有 lock（本地纯手写载荷）——页面显示「未携带 pack 元数据」
+  }
+  const pageOut = buildPage(payloads, pack)
 
   const middlewarePath = join(root, "hangong-payloads.js")
   const pagePath = join(root, "page", "payloads.js")

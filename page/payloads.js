@@ -9,6 +9,8 @@ window.HG_LIMITS = {
   customMaxChars: 204800,
 }
 
+window.HG_PACK = {"source":"https://github.com/YaoGuaiLi/hangong-prompt-pack.git","version":"0.1.0","syncedAt":"2026-12-02T01:12:26.417Z","count":3}
+
 window.HG_PAYLOADS = [
   { id: "workspace/code-style", name: "代码风格约定", chars: 584, source: "自写，2026-01，hangong 仓库示例（v2.0 迁入本包）", license: "MIT" },
   { id: "workspace/team-conventions", name: "团队协作约定", chars: 537, source: "自写，2026-01，hangong 仓库示例（v2.0 迁入本包）", license: "MIT" },
