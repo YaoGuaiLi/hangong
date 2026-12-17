@@ -9,7 +9,7 @@ window.HG_LIMITS = {
   customMaxChars: 204800,
 }
 
-window.HG_PACK = {"source":"https://github.com/YaoGuaiLi/hangong-prompt-pack.git","version":"0.1.0","syncedAt":"2026-12-16T14:13:16.828Z","count":5}
+window.HG_PACK = {"source":"https://github.com/YaoGuaiLi/hangong-prompt-pack.git","version":"0.1.0","syncedAt":"2026-12-17T09:39:20.331Z","count":5}
 
 window.HG_PAYLOADS = [
   { id: "notreject/fujiang", name: "富江人格", chars: 10604, source: "未知，2026-12", license: "NONE" },
